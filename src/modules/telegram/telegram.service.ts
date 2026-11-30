@@ -3,12 +3,12 @@ import { Message } from 'telegraf/types';
 import { prisma } from '../../config/database';
 import { config } from '../../config/env';
 import { logger } from '../../config/logger';
-import { AiParserService } from '../ai-parser/ai-parser.service';
+import { AiParserService, AiParseResult } from '../ai-parser/ai-parser.service';
 import { AttendanceIngestionService } from '../attendance/attendance-ingestion.service';
 import { AttendanceCalculationService } from '../attendance/attendance-calculation.service';
 import { ScheduledAlertsService } from './scheduled-alerts.service';
 import { AttendanceEventType, ParseStatus, RegularizationStatus } from '../../types/prisma-shim';
-import { toDateOnly, toISODateString } from '../../utils/date.utils';
+import { toBusinessWallClockDate, toDateOnly, toISODateString } from '../../utils/date.utils';
 
 export class TelegramBotService {
   private bot: Telegraf;
@@ -284,12 +284,13 @@ export class TelegramBotService {
 
       const now = new Date();
       const eventDate = toDateOnly(now);
+      const wallClockTime = toBusinessWallClockDate(now);
 
       await prisma.attendanceEvent.create({
         data: {
           employeeId: emp.id,
           eventType: AttendanceEventType.CHECK_IN,
-          eventTime: now,
+          eventTime: wallClockTime,
           eventDate,
           latitude: loc.latitude,
           longitude: loc.longitude,
@@ -302,7 +303,7 @@ export class TelegramBotService {
       await ctx.reply(
         `📍 *Location Check-In Recorded!*\n\n` +
         `👤 Employee: *${emp.name}*\n` +
-        `⏰ Time: *${now.toLocaleTimeString()}*\n` +
+        `⏰ Time: *${this.formatWallClockTime(wallClockTime)}*\n` +
         `🗺 Coordinates: \`${loc.latitude.toFixed(5)}, ${loc.longitude.toFixed(5)}\`\n` +
         `Status: Verified at location ✅`,
         { parse_mode: 'Markdown' }
@@ -329,12 +330,13 @@ export class TelegramBotService {
 
       const now = new Date();
       const eventDate = toDateOnly(now);
+      const wallClockTime = toBusinessWallClockDate(now);
 
       await prisma.attendanceEvent.create({
         data: {
           employeeId: emp.id,
           eventType: AttendanceEventType.CHECK_IN,
-          eventTime: now,
+          eventTime: wallClockTime,
           eventDate,
           photoUrl: `telegram_file:${photo.file_id}`,
           note: `Photo verified: ${caption}`,
@@ -346,7 +348,7 @@ export class TelegramBotService {
       await ctx.reply(
         `📸 *Photo Check-In Captured!*\n\n` +
         `👤 Employee: *${emp.name}*\n` +
-        `⏰ Time: *${now.toLocaleTimeString()}*\n` +
+        `⏰ Time: *${this.formatWallClockTime(wallClockTime)}*\n` +
         `Photo ID: \`${photo.file_id.slice(0, 16)}...\`\n` +
         `Your visual attendance verification has been recorded! ✅`,
         { parse_mode: 'Markdown' }
@@ -371,6 +373,14 @@ export class TelegramBotService {
     });
   }
 
+  private formatWallClockTime(wallClockDate: Date): string {
+    const h24 = wallClockDate.getUTCHours();
+    const mins = wallClockDate.getUTCMinutes();
+    const period = h24 >= 12 ? 'PM' : 'AM';
+    const h12 = h24 % 12 || 12;
+    return `${String(h12).padStart(2, '0')}:${String(mins).padStart(2, '0')} ${period}`;
+  }
+
   /**
    * Record direct attendance event triggered via button or private chat text.
    */
@@ -393,12 +403,13 @@ export class TelegramBotService {
 
     const now = new Date();
     const eventDate = toDateOnly(now);
+    const wallClockTime = toBusinessWallClockDate(now);
 
     await prisma.attendanceEvent.create({
       data: {
         employeeId: emp.id,
         eventType,
-        eventTime: now,
+        eventTime: wallClockTime,
         eventDate,
         isManual: false,
         note: `Recorded directly via Telegram interactive action`,
@@ -410,7 +421,7 @@ export class TelegramBotService {
       where: { employeeId_date: { employeeId: emp.id, date: eventDate } },
     });
 
-    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
+    const timeStr = this.formatWallClockTime(wallClockTime);
     const dateStr = toISODateString(eventDate);
 
     let extraDetails = '';
@@ -453,7 +464,7 @@ export class TelegramBotService {
     });
 
     const formatT = (d?: Date | null) =>
-      d ? new Date(d).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }) : '—';
+      d ? this.formatWallClockTime(new Date(d)) : '—';
 
     const workingH = record?.workingMinutes
       ? `${Math.floor(record.workingMinutes / 60)}h ${record.workingMinutes % 60}m`
@@ -803,6 +814,13 @@ export class TelegramBotService {
         return;
       }
 
+      // Parse natural-language time in / out / leave messages sent directly in private chat
+      const aiResult = await this.aiParser.parseMessage(msg.text);
+      if (aiResult.isAttendanceMessage && aiResult.eventType !== AttendanceEventType.UNKNOWN) {
+        await this.handlePrivateAttendanceText(ctx, msg, aiResult);
+        return;
+      }
+
       // Default fallback in private chat
       await ctx.reply(
         `👋 *Hello! Welcome to AttendanceAI.*\n\n` +
@@ -818,6 +836,64 @@ export class TelegramBotService {
       return;
     }
     await this.processMessage(msg, ctx.chat.id);
+  }
+
+  private async handlePrivateAttendanceText(
+    ctx: Context,
+    msg: Message.TextMessage,
+    aiResult: AiParseResult
+  ): Promise<void> {
+    const chatIdStr = String(msg.chat.id);
+    const tgId = String(msg.from?.id ?? 'unknown');
+    const name = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ');
+    const { AuthService } = await import('../auth/auth.service');
+    const auth = new AuthService();
+    const authRes = await auth.findOrCreateUserForTelegram(tgId, { name, username: msg.from?.username });
+
+    const employee = authRes.user.employee
+      ? await prisma.employee.findUnique({ where: { id: authRes.user.employee.id } })
+      : null;
+    if (!employee) {
+      await ctx.reply('⚠️ Could not find or create an employee profile for your Telegram ID.');
+      return;
+    }
+
+    const existing = await prisma.telegramMessage.findUnique({
+      where: { chatId_messageId: { chatId: chatIdStr, messageId: msg.message_id } },
+    });
+    if (existing) return;
+
+    const messageDate = new Date(msg.date * 1000);
+    const telegramMessage = await prisma.telegramMessage.create({
+      data: {
+        messageId: msg.message_id,
+        chatId: chatIdStr,
+        telegramUserId: tgId,
+        username: msg.from?.username,
+        firstName: msg.from?.first_name,
+        lastName: msg.from?.last_name,
+        text: msg.text,
+        messageDate,
+        parseStatus: ParseStatus.PARSED,
+        employeeId: employee.id,
+      },
+    });
+
+    await this.ingestion.ingestFromAiResult({
+      employee,
+      telegramMessageId: telegramMessage.id,
+      aiResult,
+      messageDate,
+    });
+
+    const displayTime = aiResult.timeText || this.formatWallClockTime(toBusinessWallClockDate(messageDate));
+    await ctx.reply(
+      `✅ *${aiResult.eventType.replace(/_/g, ' ')} Recorded!*\n\n` +
+      `👤 Employee: *${employee.name}* (\`${employee.employeeCode}\`)\n` +
+      `⏰ Time: *${displayTime}*\n` +
+      `📅 Date: *${toISODateString(toDateOnly(messageDate))}*`,
+      { parse_mode: 'Markdown' }
+    );
   }
 
   private async processMessage(

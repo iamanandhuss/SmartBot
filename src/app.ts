@@ -58,7 +58,9 @@ app.get('/health', (_req, res) => {
 if (config.telegram.webhookUrl) {
   const webhookPath = '/webhook/telegram';
   const botService = getTelegramBotService();
-  app.use(webhookPath, botService.getWebhookCallback(webhookPath));
+  // Do NOT pass webhookPath to app.use(): Express strips the mount path from req.url,
+  // which causes Telegraf's webhookCallback(webhookPath) filter to mismatch and 404.
+  app.use(botService.getWebhookCallback(webhookPath));
   logger.info(`Telegram webhook registered at ${webhookPath}`);
 }
 
