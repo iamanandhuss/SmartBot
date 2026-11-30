@@ -38,8 +38,13 @@ router.get(
       const endDate = new Date(Date.UTC(year, month, 0));
       await ensureMonthlyRecords(startDate, endDate);
 
+      const isViewer = req.user?.role === 'VIEWER';
       const where: any = { date: { gte: startDate, lte: endDate } };
-      if (req.query.employeeId) where.employeeId = req.query.employeeId;
+      if (isViewer && req.user?.employeeId) {
+        where.employeeId = req.user.employeeId;
+      } else if (req.query.employeeId) {
+        where.employeeId = req.query.employeeId;
+      }
 
       const records = await prisma.attendanceRecord.findMany({
         where,

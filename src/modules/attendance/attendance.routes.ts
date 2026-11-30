@@ -6,9 +6,81 @@ import { validate } from '../../middleware/validate.middleware';
 import { sendSuccess, sendPaginated } from '../../utils/response.utils';
 import { NotFoundError } from '../../middleware/error.middleware';
 import { AttendanceCalculationService } from './attendance-calculation.service';
-import { toDateOnly, toISODateString, getDateRange } from '../../utils/date.utils';
-import { AttendanceEventType, RegularizationStatus } from '../../types/prisma-shim';
+import { toBusinessWallClockDate, toDateOnly, toISODateString, getDateRange } from '../../utils/date.utils';
+import { AttendanceEventType, LeaveType, RegularizationStatus, ReviewStatus } from '../../types/prisma-shim';
 import { getTelegramBotService } from '../telegram/telegram.service';
+
+type PresenceState = 'WORKING_NOW' | 'ON_BREAK' | 'DAY_COMPLETED' | 'ON_LEAVE' | 'NOT_IN_YET';
+
+function computePresenceStatus(
+  rec?: { status?: string; firstCheckIn?: Date | null; lastCheckOut?: Date | null } | null,
+  lastEv?: { eventType?: string } | null
+): PresenceState {
+  if (rec?.status === 'LEAVE' || rec?.status === 'PERMISSION') {
+    return 'ON_LEAVE';
+  }
+  if (lastEv?.eventType === AttendanceEventType.BREAK_START) {
+    return 'ON_BREAK';
+  }
+  if (lastEv?.eventType === AttendanceEventType.CHECK_IN || lastEv?.eventType === AttendanceEventType.BREAK_END) {
+    return 'WORKING_NOW';
+  }
+  if (rec?.firstCheckIn && rec?.lastCheckOut) {
+    return 'DAY_COMPLETED';
+  }
+  if (rec?.firstCheckIn && !rec?.lastCheckOut) {
+    return 'WORKING_NOW';
+  }
+  return 'NOT_IN_YET';
+}
+
+async function computePunctualityStats(employeeId: string) {
+  const now = new Date();
+  const wallNow = toBusinessWallClockDate(now);
+  const currentYear = wallNow.getUTCFullYear();
+  const currentMonth = wallNow.getUTCMonth();
+  const startOfMonth = new Date(Date.UTC(currentYear, currentMonth, 1));
+  const endOfMonth = new Date(Date.UTC(currentYear, currentMonth + 1, 0));
+
+  const [monthRecords, allRecentRecords] = await Promise.all([
+    prisma.attendanceRecord.findMany({
+      where: { employeeId, date: { gte: startOfMonth, lte: endOfMonth } },
+      orderBy: { date: 'asc' },
+    }),
+    prisma.attendanceRecord.findMany({
+      where: { employeeId, date: { lte: toDateOnly(now) } },
+      orderBy: { date: 'desc' },
+      take: 60,
+    }),
+  ]);
+
+  let currentStreak = 0;
+  for (const rec of allRecentRecords) {
+    if (rec.status === 'WEEKEND' || rec.status === 'HOLIDAY') continue;
+    if (rec.status === 'PRESENT' && rec.lateMinutes === 0) {
+      currentStreak++;
+    } else {
+      break;
+    }
+  }
+
+  const presentRecords = monthRecords.filter((r) => r.status === 'PRESENT');
+  const onTimeRecords = presentRecords.filter((r) => r.lateMinutes === 0);
+  const onTimePercent = presentRecords.length > 0
+    ? Math.round((onTimeRecords.length / presentRecords.length) * 100)
+    : 100;
+
+  return {
+    employeeId,
+    currentStreak,
+    onTimePercent,
+    presentDays: presentRecords.length,
+    onTimeDays: onTimeRecords.length,
+    totalLateDays: presentRecords.length - onTimeRecords.length,
+    totalLateMinutes: monthRecords.reduce((sum, r) => sum + r.lateMinutes, 0),
+    totalOvertimeMinutes: monthRecords.reduce((sum, r) => sum + r.overtimeMinutes, 0),
+  };
+}
 
 const router = Router();
 const calculator = new AttendanceCalculationService();
@@ -392,18 +464,7 @@ router.get(
       const presenceList = employees.map((emp) => {
         const rec = recordMap.get(emp.id);
         const lastEv = lastEventMap.get(emp.id);
-
-        let presenceStatus: 'WORKING_NOW' | 'ON_BREAK' | 'DAY_COMPLETED' | 'ON_LEAVE' | 'NOT_IN_YET' = 'NOT_IN_YET';
-
-        if (rec?.status === 'LEAVE' || rec?.status === 'PERMISSION') {
-          presenceStatus = 'ON_LEAVE';
-        } else if (lastEv?.eventType === AttendanceEventType.BREAK_START) {
-          presenceStatus = 'ON_BREAK';
-        } else if (rec?.firstCheckIn && rec?.lastCheckOut) {
-          presenceStatus = 'DAY_COMPLETED';
-        } else if (rec?.firstCheckIn && !rec?.lastCheckOut) {
-          presenceStatus = 'WORKING_NOW';
-        }
+        const presenceStatus = computePresenceStatus(rec, lastEv);
 
         return {
           employee: emp,
@@ -441,54 +502,8 @@ router.get(
         throw new NotFoundError('Employee not specified or linked');
       }
 
-      const now = new Date();
-      const currentYear = now.getFullYear();
-      const currentMonth = now.getMonth();
-      const startOfMonth = new Date(Date.UTC(currentYear, currentMonth, 1));
-      const endOfMonth = new Date(Date.UTC(currentYear, currentMonth + 1, 0));
-
-      const [monthRecords, allRecentRecords] = await Promise.all([
-        prisma.attendanceRecord.findMany({
-          where: { employeeId: targetEmpId, date: { gte: startOfMonth, lte: endOfMonth } },
-          orderBy: { date: 'asc' },
-        }),
-        prisma.attendanceRecord.findMany({
-          where: { employeeId: targetEmpId, date: { lte: toDateOnly(now) } },
-          orderBy: { date: 'desc' },
-          take: 60,
-        }),
-      ]);
-
-      // Calculate streak: consecutive workdays present without late minutes
-      let currentStreak = 0;
-      for (const rec of allRecentRecords) {
-        if (rec.status === 'WEEKEND' || rec.status === 'HOLIDAY') continue;
-        if (rec.status === 'PRESENT' && rec.lateMinutes === 0) {
-          currentStreak++;
-        } else {
-          break;
-        }
-      }
-
-      const presentRecords = monthRecords.filter((r) => r.status === 'PRESENT');
-      const onTimeRecords = presentRecords.filter((r) => r.lateMinutes === 0);
-      const onTimePercent = presentRecords.length > 0
-        ? Math.round((onTimeRecords.length / presentRecords.length) * 100)
-        : 100;
-
-      const totalOvertime = monthRecords.reduce((sum, r) => sum + r.overtimeMinutes, 0);
-      const totalLateMinutes = monthRecords.reduce((sum, r) => sum + r.lateMinutes, 0);
-
-      sendSuccess(res, {
-        employeeId: targetEmpId,
-        currentStreak,
-        onTimePercent,
-        presentDays: presentRecords.length,
-        onTimeDays: onTimeRecords.length,
-        totalLateDays: presentRecords.length - onTimeRecords.length,
-        totalLateMinutes,
-        totalOvertimeMinutes: totalOvertime,
-      });
+      const stats = await computePunctualityStats(targetEmpId);
+      sendSuccess(res, stats);
     } catch (err) {
       next(err);
     }
@@ -686,6 +701,338 @@ router.post(
             `Your attendance regularization for *${toISODateString(reg.date)}* has been *APPROVED* by management. Your records have been updated!`,
             { parse_mode: 'Markdown' }
           ).catch(() => {});
+        }
+      }
+
+      sendSuccess(res, updated);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// ─── Phone UI Aggregated Home Payload ───────────────────────────────────────
+// GET /attendance/mobile-home?employeeId=
+router.get(
+  '/mobile-home',
+  authenticate,
+  [query('employeeId').optional().isString()],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const isViewer = req.user?.role === 'VIEWER';
+      let targetEmpId = (isViewer && req.user?.employeeId)
+        ? req.user.employeeId
+        : ((req.query.employeeId as string) || req.user?.employeeId);
+
+      if (!targetEmpId && !isViewer) {
+        const firstEmp = await prisma.employee.findFirst({
+          where: { isActive: true },
+          orderBy: { name: 'asc' },
+          select: { id: true },
+        });
+        targetEmpId = firstEmp?.id;
+      }
+
+      if (!targetEmpId) {
+        throw new NotFoundError('Employee not specified or linked');
+      }
+
+      const now = new Date();
+      const today = toDateOnly(now);
+      const wallNow = toBusinessWallClockDate(now);
+      await calculator.ensureDailyRecords(today);
+
+      const [
+        employee,
+        todayRecord,
+        todayEvents,
+        recentRecords,
+        punctuality,
+        pendingRegularizationsCount,
+        pendingLeavesCount,
+      ] = await Promise.all([
+        prisma.employee.findUnique({
+          where: { id: targetEmpId },
+          select: {
+            id: true,
+            name: true,
+            employeeCode: true,
+            telegramId: true,
+            telegramUsername: true,
+            department: true,
+            position: true,
+            workSchedules: { orderBy: { weekday: 'asc' } },
+          },
+        }),
+        prisma.attendanceRecord.findUnique({
+          where: { employeeId_date: { employeeId: targetEmpId, date: today } },
+        }),
+        prisma.attendanceEvent.findMany({
+          where: { employeeId: targetEmpId, eventDate: today, isDeleted: false },
+          orderBy: { eventTime: 'desc' },
+        }),
+        prisma.attendanceRecord.findMany({
+          where: { employeeId: targetEmpId, date: { lte: today } },
+          orderBy: { date: 'desc' },
+          take: 7,
+        }),
+        computePunctualityStats(targetEmpId),
+        prisma.regularizationRequest.count({
+          where: {
+            ...(isViewer ? { employeeId: targetEmpId } : {}),
+            status: RegularizationStatus.PENDING,
+          },
+        }),
+        prisma.leavePermission.count({
+          where: {
+            ...(isViewer ? { employeeId: targetEmpId } : {}),
+            status: ReviewStatus.PENDING,
+          },
+        }),
+      ]);
+
+      if (!employee) throw new NotFoundError('Employee', targetEmpId);
+
+      const lastEv = todayEvents[0] || null;
+      const presenceStatus = computePresenceStatus(todayRecord, lastEv);
+
+      sendSuccess(res, {
+        todayDate: toISODateString(today),
+        serverTime: wallNow.toISOString(),
+        employee,
+        todayRecord,
+        presenceStatus,
+        todayEvents,
+        recentRecords,
+        punctuality,
+        pendingRegularizationsCount,
+        pendingLeavesCount,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// ─── Phone UI 1-Tap Quick Punch (IN / OUT / BREAK) ─────────────────────────
+// POST /attendance/punch
+router.post(
+  '/punch',
+  authenticate,
+  [
+    body('eventType')
+      .isIn(['CHECK_IN', 'CHECK_OUT', 'BREAK_START', 'BREAK_END'])
+      .withMessage('eventType must be CHECK_IN, CHECK_OUT, BREAK_START, or BREAK_END'),
+    body('latitude').optional().isFloat({ min: -90, max: 90 }),
+    body('longitude').optional().isFloat({ min: -180, max: 180 }),
+    body('locationName').optional().isString().trim(),
+    body('note').optional().isString().trim(),
+    body('employeeId').optional().isString(),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const isViewer = req.user?.role === 'VIEWER';
+      const employeeId = (isViewer && req.user?.employeeId)
+        ? req.user.employeeId
+        : (req.body.employeeId || req.user?.employeeId);
+
+      if (!employeeId) {
+        throw new NotFoundError('Employee not linked');
+      }
+
+      const employee = await prisma.employee.findUnique({ where: { id: employeeId } });
+      if (!employee) throw new NotFoundError('Employee', employeeId);
+
+      const now = new Date();
+      const eventDate = toDateOnly(now);
+      const wallClockTime = toBusinessWallClockDate(now);
+
+      const hasCoords = typeof req.body.latitude === 'number' && typeof req.body.longitude === 'number';
+      const noteText =
+        req.body.note ||
+        (hasCoords
+          ? `Phone Web Punch (${Number(req.body.latitude).toFixed(5)}, ${Number(req.body.longitude).toFixed(5)})`
+          : 'Recorded via Phone Web UI');
+
+      const event = await prisma.attendanceEvent.create({
+        data: {
+          employeeId,
+          eventType: req.body.eventType as AttendanceEventType,
+          eventTime: wallClockTime,
+          eventDate,
+          latitude: hasCoords ? Number(req.body.latitude) : undefined,
+          longitude: hasCoords ? Number(req.body.longitude) : undefined,
+          locationName: req.body.locationName || undefined,
+          isManual: false,
+          note: noteText,
+        },
+      });
+
+      await calculator.calculateDailyRecord(employeeId, eventDate);
+
+      const todayRecord = await prisma.attendanceRecord.findUnique({
+        where: { employeeId_date: { employeeId, date: eventDate } },
+      });
+
+      const presenceStatus = computePresenceStatus(todayRecord, event);
+
+      sendSuccess(
+        res,
+        {
+          event,
+          todayRecord,
+          presenceStatus,
+        },
+        201
+      );
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// ─── Phone UI Self-Service Leave / Permission Request ───────────────────────
+// POST /attendance/leave-request
+router.post(
+  '/leave-request',
+  authenticate,
+  [
+    body('date').isISO8601().withMessage('Valid date required (YYYY-MM-DD)'),
+    body('type')
+      .isIn([
+        'ANNUAL_LEAVE',
+        'SICK_LEAVE',
+        'EMERGENCY_LEAVE',
+        'UNPAID_LEAVE',
+        'COMPENSATORY_LEAVE',
+        'MATERNITY_LEAVE',
+        'PATERNITY_LEAVE',
+        'OTHER',
+      ])
+      .withMessage('Valid LeaveType is required'),
+    body('isFullDay').optional().isBoolean(),
+    body('startTime').optional().matches(/^([01]\d|2[0-3]):[0-5]\d$/),
+    body('endTime').optional().matches(/^([01]\d|2[0-3]):[0-5]\d$/),
+    body('description').trim().notEmpty().withMessage('Reason is required'),
+    body('employeeId').optional().isString(),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const isViewer = req.user?.role === 'VIEWER';
+      const employeeId = (isViewer && req.user?.employeeId)
+        ? req.user.employeeId
+        : (req.body.employeeId || req.user?.employeeId);
+
+      if (!employeeId) {
+        throw new NotFoundError('Employee not linked');
+      }
+
+      const employee = await prisma.employee.findUnique({ where: { id: employeeId } });
+      if (!employee) throw new NotFoundError('Employee', employeeId);
+
+      const targetDate = toDateOnly(new Date(req.body.date));
+      const isFullDay = req.body.isFullDay !== false;
+
+      const leave = await prisma.leavePermission.create({
+        data: {
+          employeeId,
+          date: targetDate,
+          type: req.body.type as LeaveType,
+          description: req.body.description,
+          isFullDay,
+          startTime: isFullDay ? null : (req.body.startTime || null),
+          endTime: isFullDay ? null : (req.body.endTime || null),
+          status: ReviewStatus.PENDING,
+        },
+        include: {
+          employee: { select: { id: true, name: true, employeeCode: true, department: true } },
+        },
+      });
+
+      // Notify admins on Telegram asynchronously
+      try {
+        const admins = await prisma.user.findMany({
+          where: { role: 'ADMIN', telegramId: { not: null }, isActive: true },
+          select: { telegramId: true },
+        });
+        const bot = getTelegramBotService().getBotInstance();
+        const dateStr = toISODateString(targetDate);
+        for (const admin of admins) {
+          if (!admin.telegramId) continue;
+          await bot.telegram
+            .sendMessage(
+              admin.telegramId,
+              `🏖 *New Leave / Permission Request*\n\n` +
+              `👤 *Employee:* ${employee.name} (\`${employee.employeeCode}\`)\n` +
+              `📅 *Date:* ${dateStr} (${isFullDay ? 'Full Day' : `${req.body.startTime || ''} - ${req.body.endTime || ''}`})\n` +
+              `🏷 *Type:* ${String(req.body.type).replace(/_/g, ' ')}\n` +
+              `📝 *Reason:* _${req.body.description}_\n\n` +
+              `Open the Attendance Dashboard to review and approve.`,
+              { parse_mode: 'Markdown' }
+            )
+            .catch(() => {});
+        }
+      } catch {
+        // Non-blocking notification
+      }
+
+      sendSuccess(res, leave, 201);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// POST /attendance/leaves/:id/review
+router.post(
+  '/leaves/:id/review',
+  authenticate,
+  requireManager,
+  [
+    param('id').notEmpty(),
+    body('action').isIn(['APPROVE', 'REJECT']).withMessage('Action must be APPROVE or REJECT'),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const id = String(req.params.id);
+      const { action } = req.body;
+
+      const leave = await prisma.leavePermission.findUnique({
+        where: { id },
+        include: { employee: true },
+      });
+      if (!leave) throw new NotFoundError('LeavePermission', id);
+
+      const newStatus = action === 'APPROVE' ? ReviewStatus.APPROVED : ReviewStatus.REJECTED;
+      const updated = await prisma.leavePermission.update({
+        where: { id },
+        data: {
+          status: newStatus,
+          approvedBy: req.user?.email || 'Admin',
+          approvedAt: new Date(),
+        },
+      });
+
+      await calculator.calculateDailyRecord(leave.employeeId, leave.date);
+
+      if (leave.employee.telegramId) {
+        try {
+          const bot = getTelegramBotService().getBotInstance();
+          await bot.telegram
+            .sendMessage(
+              leave.employee.telegramId,
+              action === 'APPROVE'
+                ? `🎉 *Leave Approved!*\nYour request for *${toISODateString(leave.date)}* was approved.`
+                : `⚠️ *Leave Rejected*\nYour request for *${toISODateString(leave.date)}* was declined.`,
+              { parse_mode: 'Markdown' }
+            )
+            .catch(() => {});
+        } catch {
+          // Non-blocking
         }
       }
 
