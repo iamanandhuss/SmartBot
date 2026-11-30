@@ -43,7 +43,7 @@ const limiter = rateLimit({
   legacyHeaders: false,
   message: { success: false, error: { code: 'RATE_LIMITED', message: 'Too many requests' } },
 });
-app.use(limiter);
+app.use(config.apiPrefix, limiter);
 
 // ── Body parsing ───────────────────────────────────────────────────────────
 app.use(express.json({ limit: '1mb' }));

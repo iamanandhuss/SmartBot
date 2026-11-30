@@ -924,12 +924,19 @@ export class TelegramBotService {
 
     if (config.telegram.webhookUrl) {
       logger.info(`Starting Telegram bot in webhook mode: ${config.telegram.webhookUrl}`);
-      await this.bot.telegram.setWebhook(config.telegram.webhookUrl, {
-        secret_token: config.telegram.webhookSecret,
-      });
+      try {
+        await this.bot.telegram.setWebhook(
+          config.telegram.webhookUrl,
+          config.telegram.webhookSecret ? { secret_token: config.telegram.webhookSecret } : undefined
+        );
+      } catch (err) {
+        logger.error('Failed to register Telegram webhook (server will remain online):', err);
+      }
     } else {
       logger.info('Starting Telegram bot in polling mode');
-      this.bot.launch();
+      this.bot.launch().catch((err) => {
+        logger.error('Telegram polling error (ensure no other instance is running with the same token):', err);
+      });
     }
   }
 
@@ -941,9 +948,10 @@ export class TelegramBotService {
   }
 
   getWebhookCallback(path: string) {
-    return this.bot.webhookCallback(path, {
-      secretToken: config.telegram.webhookSecret,
-    });
+    return this.bot.webhookCallback(
+      path,
+      config.telegram.webhookSecret ? { secretToken: config.telegram.webhookSecret } : undefined
+    );
   }
 
   getBotInstance(): Telegraf {

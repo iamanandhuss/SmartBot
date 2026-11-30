@@ -70,10 +70,14 @@ export const config = {
 
   telegram: {
     botToken: env.TELEGRAM_BOT_TOKEN,
-    webhookUrl: env.TELEGRAM_WEBHOOK_URL,
-    webhookSecret: env.TELEGRAM_WEBHOOK_SECRET,
+    webhookUrl:
+      env.TELEGRAM_WEBHOOK_URL?.trim() ||
+      (process.env.RENDER_EXTERNAL_URL
+        ? `${process.env.RENDER_EXTERNAL_URL.replace(/\/$/, '')}/webhook/telegram`
+        : undefined),
+    webhookSecret: env.TELEGRAM_WEBHOOK_SECRET?.trim() || undefined,
     allowedGroupIds: env.TELEGRAM_ALLOWED_GROUP_IDS
-      ? env.TELEGRAM_ALLOWED_GROUP_IDS.split(',').map((id) => id.trim())
+      ? env.TELEGRAM_ALLOWED_GROUP_IDS.split(',').map((id) => id.trim()).filter(Boolean)
       : [],
   },
 
