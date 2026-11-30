@@ -2,7 +2,8 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { body } from 'express-validator';
 import { AuthService } from './auth.service';
 import { validate } from '../../middleware/validate.middleware';
-import { authenticate } from '../../middleware/auth.middleware';
+import { authenticate, requireRole } from '../../middleware/auth.middleware';
+import { UserRole } from '@prisma/client';
 import { sendSuccess, sendCreated } from '../../utils/response.utils';
 
 const router = Router();
@@ -64,15 +65,20 @@ router.post(
 
 // ─── Telegram Authentication Routes ──────────────────────────────────────────
 
-// GET /auth/telegram/employees - List active employees with linked Telegram IDs
-router.get('/telegram/employees', async (_req: Request, res: Response, next: NextFunction) => {
-  try {
-    const list = await authService.getLinkedTelegramEmployees();
-    sendSuccess(res, list);
-  } catch (err) {
-    next(err);
+// GET /auth/telegram/employees - Admin/Manager list of employees with linked Telegram IDs
+router.get(
+  '/telegram/employees',
+  authenticate,
+  requireRole(UserRole.ADMIN, UserRole.MANAGER),
+  async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const list = await authService.getLinkedTelegramEmployees();
+      sendSuccess(res, list);
+    } catch (err) {
+      next(err);
+    }
   }
-});
+);
 
 // POST /auth/telegram/widget - Official Telegram Login Widget callback
 router.post(
@@ -90,7 +96,7 @@ router.post(
 // POST /auth/telegram/send-code - Request 6-digit OTP code to Telegram chat
 router.post(
   '/telegram/send-code',
-  [body('identifier').trim().notEmpty().withMessage('Telegram username or ID is required')],
+  [body('identifier').trim().notEmpty().withMessage('Telegram User ID, @username, or linked phone is required')],
   validate,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
@@ -102,32 +108,22 @@ router.post(
   }
 );
 
-// POST /auth/telegram/verify-code - Verify 6-digit OTP code
+// POST /auth/telegram/verify-code - Verify 6-digit OTP code (with optional telegramId/identifier)
 router.post(
   '/telegram/verify-code',
   [
-    body('telegramId').trim().notEmpty().withMessage('Telegram ID is required'),
-    body('code').trim().isLength({ min: 6, max: 6 }).withMessage('Valid 6-digit code is required'),
+    body('telegramId').optional({ values: 'falsy' }).trim().isString(),
+    body('identifier').optional({ values: 'falsy' }).trim().isString(),
+    body('code').trim().matches(/^\d{6}$/).withMessage('Valid 6-digit code is required'),
   ],
   validate,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const result = await authService.verifyTelegramLoginCode(req.body.telegramId, req.body.code);
-      sendSuccess(res, result);
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// POST /auth/telegram/quick - 1-Click quick login for linked Telegram employees
-router.post(
-  '/telegram/quick',
-  [body('telegramId').trim().notEmpty().withMessage('Telegram ID is required')],
-  validate,
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const result = await authService.telegramQuickLogin(req.body.telegramId);
+      const result = await authService.verifyTelegramLoginCode({
+        telegramId: req.body.telegramId,
+        identifier: req.body.identifier,
+        code: req.body.code,
+      });
       sendSuccess(res, result);
     } catch (err) {
       next(err);

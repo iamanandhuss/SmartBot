@@ -45,6 +45,7 @@ export class TelegramBotService {
       ['☕ Start Break', '🔙 End Break'],
       ['📊 My Status', '📝 Regularize'],
       ['🔐 Login Code', '🌐 Open Dashboard'],
+      [Markup.button.contactRequest('📱 Link Phone Number')],
     ]).resize();
   }
 
@@ -136,6 +137,7 @@ export class TelegramBotService {
     this.bot.command('start', async (ctx) => {
       const tgId = String(ctx.from?.id);
       const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
+      const startArg = (ctx.message as Message.TextMessage)?.text?.trim().split(/\s+/)[1]?.toLowerCase();
       const { AuthService } = await import('../auth/auth.service');
       const auth = new AuthService();
       const authRes = await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
@@ -147,9 +149,14 @@ export class TelegramBotService {
         `🆔 *Your Telegram User ID:* \`${tgId}\`\n` +
         `👤 *Telegram Username:* ${ctx.from?.username ? '@' + ctx.from.username : 'None'}\n` +
         `📋 *Account Status:* ${statusText}\n\n` +
-        `👇 *Use the buttons below to Punch In, Punch Out, track breaks, or generate login codes:*`,
+        `👇 *Use the buttons below to Punch In, Punch Out, get a Web Login Code, or Link your Phone Number:*`,
         { parse_mode: 'Markdown', ...this.getMainKeyboard() }
       );
+
+      if (startArg === 'login' || startArg === 'web' || startArg === 'auth') {
+        await this.issueAndSendLoginCode(ctx, tgId, auth);
+        return;
+      }
 
       await ctx.reply(`⚡ *Quick Punch Actions:*`, {
         parse_mode: 'Markdown',
@@ -263,6 +270,46 @@ export class TelegramBotService {
     this.bot.action(/^rejc_reg_(.+)$/, async (ctx) => {
       const regId = ctx.match[1];
       await this.handleAdminRegularizationDecision(ctx, regId, false);
+    });
+
+    // ── Contact Sharing Handler (Links user's own verified phone number) ──
+    this.bot.on('contact', async (ctx) => {
+      const contact = ctx.message.contact;
+      const tgId = String(ctx.from?.id || '');
+      if (!contact?.phone_number || !tgId) return;
+
+      if (!contact.user_id || String(contact.user_id) !== tgId) {
+        await ctx.reply(
+          `⚠️ Please tap the *📱 Link Phone Number* keyboard button to share your own Telegram phone number.`,
+          { parse_mode: 'Markdown', ...this.getMainKeyboard() }
+        );
+        return;
+      }
+
+      const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
+      const { AuthService } = await import('../auth/auth.service');
+      const auth = new AuthService();
+      const authRes = await auth.findOrCreateUserForTelegram(tgId, {
+        name,
+        username: ctx.from?.username,
+        phone: contact.phone_number,
+      });
+
+      if (authRes.user.employee?.id) {
+        await prisma.employee.update({
+          where: { id: authRes.user.employee.id },
+          data: { phone: contact.phone_number },
+        });
+      }
+
+      const emp = authRes.user.employee;
+      await ctx.reply(
+        `✅ *Phone Number Linked Successfully!*\n\n` +
+        `📱 *Phone:* \`${contact.phone_number}\`\n` +
+        `👤 *Account:* ${emp ? `*${emp.name}* (\`${emp.employeeCode}\`)` : `*${authRes.user.name}*`}\n\n` +
+        `You can now enter your phone number on the web login page to receive a 6-digit login code here!`,
+        { parse_mode: 'Markdown', ...this.getMainKeyboard() }
+      );
     });
 
     // ── Location Check-in Handler ──────────────────────────────────────────
@@ -483,6 +530,44 @@ export class TelegramBotService {
     );
   }
 
+  private async issueAndSendLoginCode(
+    ctx: Context,
+    tgId: string,
+    auth?: import('../auth/auth.service').AuthService
+  ): Promise<void> {
+    const authService = auth ?? new (await import('../auth/auth.service')).AuthService();
+    const issued = await authService.issueTelegramLoginCode(tgId);
+    const frontendUrl = this.getFrontendUrl();
+    const loginUrl = `${frontendUrl}/login?tgId=${encodeURIComponent(tgId)}&code=${issued.code}`;
+
+    if (this.isPublicButtonUrl(frontendUrl)) {
+      await ctx.reply(
+        `🔐 *Your Web Login Code*\n\n` +
+        `Your 6-digit verification code is:\n\n` +
+        `👉 *\`${issued.code}\`*\n\n` +
+        `🆔 *Telegram ID:* \`${tgId}\`\n` +
+        `⏰ Valid for 5 minutes.\n\n` +
+        `Tap the button below to log in automatically, OR enter the 6-digit code on the web login page:`,
+        {
+          parse_mode: 'Markdown',
+          ...Markup.inlineKeyboard([
+            [Markup.button.url('🚀 1-Tap Sign In to Dashboard', loginUrl)],
+          ]),
+        }
+      );
+      return;
+    }
+
+    await ctx.reply(
+      `🔐 *Your Web Login Code*\n\n` +
+      `Your 6-digit verification code is:\n\n` +
+      `👉 *\`${issued.code}\`*\n\n` +
+      `⏰ Valid for 5 minutes.\n` +
+      `Enter this code at ${frontendUrl}/login to log in.`,
+      { parse_mode: 'Markdown' }
+    );
+  }
+
   /**
    * Handle login code request.
    */
@@ -492,27 +577,7 @@ export class TelegramBotService {
     const { AuthService } = await import('../auth/auth.service');
     const auth = new AuthService();
     await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
-
-    const code = Math.floor(100000 + Math.random() * 900000).toString();
-    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
-
-    await prisma.telegramLoginCode.updateMany({
-      where: { telegramId: tgId, used: false },
-      data: { used: true },
-    });
-
-    await prisma.telegramLoginCode.create({
-      data: { telegramId: tgId, code, expiresAt },
-    });
-
-    await ctx.reply(
-      `🔐 *Your Web Login Code*\n\n` +
-      `Your 6-digit verification code is:\n\n` +
-      `👉 *\`${code}\`*\n\n` +
-      `⏰ Valid for 5 minutes.\n` +
-      `Enter this code on ${this.getFrontendUrl()}/login to log in.`,
-      { parse_mode: 'Markdown' }
-    );
+    await this.issueAndSendLoginCode(ctx, tgId, auth);
   }
 
   /**
