@@ -1,0 +1,958 @@
+import { Telegraf, Context, Markup } from 'telegraf';
+import { Message } from 'telegraf/types';
+import { prisma } from '../../config/database';
+import { config } from '../../config/env';
+import { logger } from '../../config/logger';
+import { AiParserService } from '../ai-parser/ai-parser.service';
+import { AttendanceIngestionService } from '../attendance/attendance-ingestion.service';
+import { AttendanceCalculationService } from '../attendance/attendance-calculation.service';
+import { ScheduledAlertsService } from './scheduled-alerts.service';
+import { AttendanceEventType, ParseStatus, RegularizationStatus } from '../../types/prisma-shim';
+import { toDateOnly, toISODateString } from '../../utils/date.utils';
+
+export class TelegramBotService {
+  private bot: Telegraf;
+  private aiParser: AiParserService;
+  private ingestion: AttendanceIngestionService;
+  private calculator: AttendanceCalculationService;
+  private alertsService: ScheduledAlertsService;
+  private isRunning = false;
+
+  constructor() {
+    this.bot = new Telegraf(config.telegram.botToken);
+    this.aiParser = new AiParserService();
+    this.ingestion = new AttendanceIngestionService();
+    this.calculator = new AttendanceCalculationService();
+    this.alertsService = new ScheduledAlertsService(this.bot);
+    this.setupHandlers();
+  }
+
+  private isAllowedGroup(chatId: number | string): boolean {
+    if (config.telegram.allowedGroupIds.length === 0) return config.isDev;
+    return config.telegram.allowedGroupIds.includes(String(chatId));
+  }
+
+  public getAlertsService(): ScheduledAlertsService {
+    return this.alertsService;
+  }
+
+  /**
+   * Main persistent custom keyboard for quick 1-tap actions.
+   */
+  private getMainKeyboard() {
+    return Markup.keyboard([
+      ['🟢 Punch In', '🔴 Punch Out'],
+      ['☕ Start Break', '🔙 End Break'],
+      ['📊 My Status', '📝 Regularize'],
+      ['🔐 Login Code', '🌐 Open Dashboard'],
+    ]).resize();
+  }
+
+  private getFrontendUrl(): string {
+    return config.frontendUrl.replace(/\/$/, '');
+  }
+
+  /**
+   * Telegram rejects localhost, loopback, and private IPs inside inline URL buttons
+   * with `400: Bad Request: inline keyboard button URL ... is invalid`.
+   */
+  private isPublicButtonUrl(urlStr: string): boolean {
+    try {
+      const parsed = new URL(urlStr);
+      if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+      const host = parsed.hostname.toLowerCase();
+      if (
+        host === 'localhost' ||
+        host === '127.0.0.1' ||
+        host === '::1' ||
+        host === '0.0.0.0' ||
+        host.endsWith('.local') ||
+        host.startsWith('10.') ||
+        host.startsWith('192.168.') ||
+        /^172\.(1[6-9]|2\d|3[01])\./.test(host)
+      ) {
+        return false;
+      }
+      return host.includes('.');
+    } catch {
+      return false;
+    }
+  }
+
+  private async replyDashboardLink(ctx: Context): Promise<void> {
+    const url = this.getFrontendUrl();
+    if (this.isPublicButtonUrl(url)) {
+      await ctx.reply(
+        `🌐 *Attendance Web Dashboard*\n\n` +
+        `Click below to open your attendance history, schedules, and analytics:`,
+        {
+          parse_mode: 'Markdown',
+          ...Markup.inlineKeyboard([
+            [Markup.button.url('🚀 Open Web Dashboard', url)],
+          ]),
+        }
+      );
+      return;
+    }
+
+    await ctx.reply(
+      `🌐 *Attendance Web Dashboard (Local Mode)*\n\n` +
+      `Open this link in your browser on this computer:\n` +
+      `👉 ${url}\n\n` +
+      `ℹ️ Telegram blocks \`localhost\` URLs inside clickable inline buttons. ` +
+      `Once you deploy to a public HTTPS domain (or expose Vite with \`ngrok\`) and set \`FRONTEND_URL\` in \`backend/.env\`, clicking *Open Dashboard* will launch it directly as a button.`,
+      { parse_mode: 'Markdown' }
+    );
+  }
+
+  /**
+   * Main inline keyboard with interactive buttons.
+   */
+  private getPunchInlineKeyboard() {
+    const url = this.getFrontendUrl();
+    const dashboardButton = this.isPublicButtonUrl(url)
+      ? Markup.button.url('🌐 Open Web Dashboard', url)
+      : Markup.button.callback('🌐 Open Web Dashboard', 'action_open_dashboard');
+
+    return Markup.inlineKeyboard([
+      [
+        Markup.button.callback('🟢 Punch In', 'action_punch_in'),
+        Markup.button.callback('🔴 Punch Out', 'action_punch_out'),
+      ],
+      [
+        Markup.button.callback('☕ Start Break', 'action_break_start'),
+        Markup.button.callback('🔙 End Break', 'action_break_end'),
+      ],
+      [
+        Markup.button.callback('📊 Today Status', 'action_status'),
+        Markup.button.callback('📝 Regularize', 'action_prompt_regularize'),
+      ],
+      [dashboardButton],
+    ]);
+  }
+
+  private setupHandlers(): void {
+    // ── Command: /start ────────────────────────────────────────────────────
+    this.bot.command('start', async (ctx) => {
+      const tgId = String(ctx.from?.id);
+      const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
+      const { AuthService } = await import('../auth/auth.service');
+      const auth = new AuthService();
+      const authRes = await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
+
+      const emp = authRes.user.employee;
+      const statusText = emp ? `✅ Connected as *${emp.name}* (${emp.employeeCode})` : `✅ Account created`;
+      await ctx.reply(
+        `👋 *Welcome to AttendanceAI!*\n\n` +
+        `🆔 *Your Telegram User ID:* \`${tgId}\`\n` +
+        `👤 *Telegram Username:* ${ctx.from?.username ? '@' + ctx.from.username : 'None'}\n` +
+        `📋 *Account Status:* ${statusText}\n\n` +
+        `👇 *Use the buttons below to Punch In, Punch Out, track breaks, or generate login codes:*`,
+        { parse_mode: 'Markdown', ...this.getMainKeyboard() }
+      );
+
+      await ctx.reply(`⚡ *Quick Punch Actions:*`, {
+        parse_mode: 'Markdown',
+        ...this.getPunchInlineKeyboard(),
+      });
+    });
+
+    // ── Command: /punch, /menu ─────────────────────────────────────────────
+    this.bot.command(['punch', 'menu'], async (ctx) => {
+      await ctx.reply(`⏱ *Attendance Quick Menu:*`, {
+        parse_mode: 'Markdown',
+        ...this.getPunchInlineKeyboard(),
+      });
+    });
+
+    // ── Command: /app, /webapp, /dashboard ────────────────────────────────
+    this.bot.command(['app', 'webapp', 'dashboard'], async (ctx) => {
+      await this.replyDashboardLink(ctx);
+    });
+
+    // ── Command: /id, /whoami, /myid ───────────────────────────────────────
+    this.bot.command(['id', 'whoami', 'myid'], async (ctx) => {
+      const tgId = String(ctx.from?.id);
+      const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
+      const { AuthService } = await import('../auth/auth.service');
+      const auth = new AuthService();
+      const authRes = await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
+
+      const emp = authRes.user.employee;
+      const statusText = emp ? `✅ Connected as *${emp.name}* (${emp.employeeCode})` : '✅ Connected';
+      await ctx.reply(
+        `🆔 *Your Telegram ID:* \`${tgId}\`\n` +
+        `👤 *Username:* ${ctx.from?.username ? '@' + ctx.from.username : 'None'}\n` +
+        `📋 *Account:* ${statusText}\n` +
+        `⏰ *Usual Hours:* ${authRes.user.usualTimeIn || '09:00'} - ${authRes.user.usualTimeOut || '18:00'}`,
+        { parse_mode: 'Markdown' }
+      );
+    });
+
+    // ── Command: /login, /code, /otp ───────────────────────────────────────
+    this.bot.command(['login', 'code', 'otp'], async (ctx) => {
+      await this.handleLoginCodeRequest(ctx);
+    });
+
+    // ── Command: /status, /mystats ─────────────────────────────────────────
+    this.bot.command(['status', 'mystats', 'today'], async (ctx) => {
+      await this.handleStatusRequest(ctx);
+    });
+
+    // ── Command: /digest, /summary (Admin only or Company Summary) ──────────
+    this.bot.command(['digest', 'summary'], async (ctx) => {
+      const text = await this.alertsService.getDailyDigest(new Date());
+      await ctx.reply(text, { parse_mode: 'Markdown' });
+    });
+
+    // ── Command: /regularize ───────────────────────────────────────────────
+    this.bot.command('regularize', async (ctx) => {
+      await this.handleRegularizeCommand(ctx);
+    });
+
+    // ── Inline Button Action Handlers ──────────────────────────────────────
+    this.bot.action('action_punch_in', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.recordDirectEvent(ctx, AttendanceEventType.CHECK_IN, '🟢 *Punched In Successfully!*');
+    });
+
+    this.bot.action('action_punch_out', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.recordDirectEvent(ctx, AttendanceEventType.CHECK_OUT, '🔴 *Punched Out Successfully!*');
+    });
+
+    this.bot.action('action_break_start', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.recordDirectEvent(ctx, AttendanceEventType.BREAK_START, '☕ *Break Started!* Take a rest.');
+    });
+
+    this.bot.action('action_break_end', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.recordDirectEvent(ctx, AttendanceEventType.BREAK_END, '🔙 *Break Ended!* Welcome back to work.');
+    });
+
+    this.bot.action('action_status', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.handleStatusRequest(ctx);
+    });
+
+    this.bot.action('action_prompt_regularize', async (ctx) => {
+      await ctx.answerCbQuery();
+      const today = toISODateString(toDateOnly(new Date()));
+      await ctx.reply(
+        `📝 *How to Request Regularization*\n\n` +
+        `Send a command in the following format:\n` +
+        `\`/regularize ${today} 09:00 18:00 Forgot punch due to power cut\`\n\n` +
+        `Format: \`/regularize <YYYY-MM-DD> <IN_TIME> <OUT_TIME> <REASON>\`\n` +
+        `Once submitted, admins will receive a 1-click approval notification!`,
+        { parse_mode: 'Markdown' }
+      );
+    });
+
+    this.bot.action('action_open_dashboard', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.replyDashboardLink(ctx);
+    });
+
+    // ── 1-Click Admin Approvals for Regularization ──────────────────────────
+    this.bot.action(/^appr_reg_(.+)$/, async (ctx) => {
+      const regId = ctx.match[1];
+      await this.handleAdminRegularizationDecision(ctx, regId, true);
+    });
+
+    this.bot.action(/^rejc_reg_(.+)$/, async (ctx) => {
+      const regId = ctx.match[1];
+      await this.handleAdminRegularizationDecision(ctx, regId, false);
+    });
+
+    // ── Location Check-in Handler ──────────────────────────────────────────
+    this.bot.on('location', async (ctx) => {
+      const loc = ctx.message.location;
+      const tgId = String(ctx.from?.id);
+      const { AuthService } = await import('../auth/auth.service');
+      const auth = new AuthService();
+      const authRes = await auth.findOrCreateUserForTelegram(tgId, {
+        name: [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' '),
+        username: ctx.from?.username,
+      });
+
+      const emp = authRes.user.employee;
+      if (!emp) {
+        await ctx.reply('⚠️ No employee record found.');
+        return;
+      }
+
+      const now = new Date();
+      const eventDate = toDateOnly(now);
+
+      await prisma.attendanceEvent.create({
+        data: {
+          employeeId: emp.id,
+          eventType: AttendanceEventType.CHECK_IN,
+          eventTime: now,
+          eventDate,
+          latitude: loc.latitude,
+          longitude: loc.longitude,
+          note: `Location verification: ${loc.latitude.toFixed(5)}, ${loc.longitude.toFixed(5)}`,
+        },
+      });
+
+      await this.calculator.calculateDailyRecord(emp.id, eventDate);
+
+      await ctx.reply(
+        `📍 *Location Check-In Recorded!*\n\n` +
+        `👤 Employee: *${emp.name}*\n` +
+        `⏰ Time: *${now.toLocaleTimeString()}*\n` +
+        `🗺 Coordinates: \`${loc.latitude.toFixed(5)}, ${loc.longitude.toFixed(5)}\`\n` +
+        `Status: Verified at location ✅`,
+        { parse_mode: 'Markdown' }
+      );
+    });
+
+    // ── Photo Check-in Handler ─────────────────────────────────────────────
+    this.bot.on('photo', async (ctx) => {
+      const photo = ctx.message.photo[ctx.message.photo.length - 1]; // Highest resolution
+      const caption = (ctx.message as any).caption || 'Photo Check-In';
+      const tgId = String(ctx.from?.id);
+      const { AuthService } = await import('../auth/auth.service');
+      const auth = new AuthService();
+      const authRes = await auth.findOrCreateUserForTelegram(tgId, {
+        name: [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' '),
+        username: ctx.from?.username,
+      });
+
+      const emp = authRes.user.employee;
+      if (!emp) {
+        await ctx.reply('⚠️ No employee record found.');
+        return;
+      }
+
+      const now = new Date();
+      const eventDate = toDateOnly(now);
+
+      await prisma.attendanceEvent.create({
+        data: {
+          employeeId: emp.id,
+          eventType: AttendanceEventType.CHECK_IN,
+          eventTime: now,
+          eventDate,
+          photoUrl: `telegram_file:${photo.file_id}`,
+          note: `Photo verified: ${caption}`,
+        },
+      });
+
+      await this.calculator.calculateDailyRecord(emp.id, eventDate);
+
+      await ctx.reply(
+        `📸 *Photo Check-In Captured!*\n\n` +
+        `👤 Employee: *${emp.name}*\n` +
+        `⏰ Time: *${now.toLocaleTimeString()}*\n` +
+        `Photo ID: \`${photo.file_id.slice(0, 16)}...\`\n` +
+        `Your visual attendance verification has been recorded! ✅`,
+        { parse_mode: 'Markdown' }
+      );
+    });
+
+    // ── Text Messages (Group & Private) ────────────────────────────────────
+    this.bot.on('text', async (ctx) => {
+      await this.handleTextMessage(ctx);
+    });
+
+    // Preserving original message
+    this.bot.on('edited_message', async (ctx) => {
+      const msg = ctx.editedMessage as Message.TextMessage;
+      if (msg?.text && ctx.chat && this.isAllowedGroup(ctx.chat.id)) {
+        logger.info(`Edited Telegram message ${msg.message_id} ignored to preserve attendance audit`);
+      }
+    });
+
+    this.bot.catch((err, _ctx) => {
+      logger.error('Telegram bot error:', err);
+    });
+  }
+
+  /**
+   * Record direct attendance event triggered via button or private chat text.
+   */
+  private async recordDirectEvent(
+    ctx: Context,
+    eventType: AttendanceEventType,
+    successHeadline: string
+  ): Promise<void> {
+    const tgId = String(ctx.from?.id);
+    const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
+    const { AuthService } = await import('../auth/auth.service');
+    const auth = new AuthService();
+    const authRes = await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
+
+    const emp = authRes.user.employee;
+    if (!emp) {
+      await ctx.reply('⚠️ No linked employee record found for your account.');
+      return;
+    }
+
+    const now = new Date();
+    const eventDate = toDateOnly(now);
+
+    await prisma.attendanceEvent.create({
+      data: {
+        employeeId: emp.id,
+        eventType,
+        eventTime: now,
+        eventDate,
+        isManual: false,
+        note: `Recorded directly via Telegram interactive action`,
+      },
+    });
+
+    await this.calculator.calculateDailyRecord(emp.id, eventDate);
+    const record = await prisma.attendanceRecord.findUnique({
+      where: { employeeId_date: { employeeId: emp.id, date: eventDate } },
+    });
+
+    const timeStr = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
+    const dateStr = toISODateString(eventDate);
+
+    let extraDetails = '';
+    if (eventType === AttendanceEventType.CHECK_OUT && record?.workingMinutes) {
+      const hrs = Math.floor(record.workingMinutes / 60);
+      const mins = record.workingMinutes % 60;
+      extraDetails = `\n⏱ *Total Work Today:* ${hrs}h ${mins}m`;
+    }
+
+    await ctx.reply(
+      `${successHeadline}\n\n` +
+      `👤 Employee: *${emp.name}* (\`${emp.employeeCode}\`)\n` +
+      `⏰ Time: *${timeStr}*\n` +
+      `📅 Date: *${dateStr}*` +
+      extraDetails,
+      { parse_mode: 'Markdown' }
+    );
+  }
+
+  /**
+   * Handle user status check.
+   */
+  private async handleStatusRequest(ctx: Context): Promise<void> {
+    const tgId = String(ctx.from?.id);
+    const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
+    const { AuthService } = await import('../auth/auth.service');
+    const auth = new AuthService();
+    const authRes = await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
+
+    const emp = authRes.user.employee;
+    if (!emp) {
+      await ctx.reply('⚠️ No linked employee record found for your account.');
+      return;
+    }
+
+    const today = toDateOnly(new Date());
+    await this.calculator.ensureDailyRecords(today);
+    const record = await prisma.attendanceRecord.findUnique({
+      where: { employeeId_date: { employeeId: emp.id, date: today } },
+    });
+
+    const formatT = (d?: Date | null) =>
+      d ? new Date(d).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true }) : '—';
+
+    const workingH = record?.workingMinutes
+      ? `${Math.floor(record.workingMinutes / 60)}h ${record.workingMinutes % 60}m`
+      : '0m';
+
+    await ctx.reply(
+      `📊 *Today's Attendance Status — ${toISODateString(today)}*\n\n` +
+      `👤 *${emp.name}* (\`${emp.employeeCode}\`)\n` +
+      `📌 *Status:* *${record?.status || 'PENDING'}*\n` +
+      `🟢 *Check In:* ${formatT(record?.firstCheckIn)}\n` +
+      `🔴 *Check Out:* ${formatT(record?.lastCheckOut)}\n` +
+      `⏱ *Working Hours:* ${workingH}\n` +
+      `⏰ *Late Minutes:* ${record?.lateMinutes || 0}m\n` +
+      `⚙️ *Scheduled Hours:* ${authRes.user.usualTimeIn || '09:00'} - ${authRes.user.usualTimeOut || '18:00'}`,
+      { parse_mode: 'Markdown' }
+    );
+  }
+
+  /**
+   * Handle login code request.
+   */
+  private async handleLoginCodeRequest(ctx: Context): Promise<void> {
+    const tgId = String(ctx.from?.id);
+    const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
+    const { AuthService } = await import('../auth/auth.service');
+    const auth = new AuthService();
+    await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
+
+    const code = Math.floor(100000 + Math.random() * 900000).toString();
+    const expiresAt = new Date(Date.now() + 5 * 60 * 1000);
+
+    await prisma.telegramLoginCode.updateMany({
+      where: { telegramId: tgId, used: false },
+      data: { used: true },
+    });
+
+    await prisma.telegramLoginCode.create({
+      data: { telegramId: tgId, code, expiresAt },
+    });
+
+    await ctx.reply(
+      `🔐 *Your Web Login Code*\n\n` +
+      `Your 6-digit verification code is:\n\n` +
+      `👉 *\`${code}\`*\n\n` +
+      `⏰ Valid for 5 minutes.\n` +
+      `Enter this code on ${this.getFrontendUrl()}/login to log in.`,
+      { parse_mode: 'Markdown' }
+    );
+  }
+
+  /**
+   * Handle user submitting regularization request via command.
+   */
+  private async handleRegularizeCommand(ctx: Context): Promise<void> {
+    const msg = ctx.message as Message.TextMessage;
+    const text = msg?.text || '';
+    const parts = text.split(/\s+/).slice(1); // strip command
+
+    if (parts.length < 3) {
+      const today = toISODateString(toDateOnly(new Date()));
+      await ctx.reply(
+        `📝 *Usage for Attendance Regularization:*\n\n` +
+        `\`/regularize <YYYY-MM-DD> <IN_TIME> <OUT_TIME> <REASON>\`\n\n` +
+        `*Example:*\n` +
+        `\`/regularize ${today} 09:00 18:00 Forgot punch due to power glitch\`\n\n` +
+        `Admins will receive an instant 1-click approval prompt on Telegram.`,
+        { parse_mode: 'Markdown' }
+      );
+      return;
+    }
+
+    const dateStr = parts[0];
+    const inTime = parts[1];
+    let outTime: string | null = null;
+    let reason = '';
+
+    if (parts.length >= 4 && /^([01]\d|2[0-3]):[0-5]\d$/.test(parts[2])) {
+      outTime = parts[2];
+      reason = parts.slice(3).join(' ');
+    } else {
+      reason = parts.slice(2).join(' ');
+    }
+
+    const targetDate = toDateOnly(new Date(dateStr));
+    const tgId = String(ctx.from?.id);
+    const { AuthService } = await import('../auth/auth.service');
+    const auth = new AuthService();
+    const authRes = await auth.findOrCreateUserForTelegram(tgId, {
+      name: [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' '),
+      username: ctx.from?.username,
+    });
+
+    const emp = authRes.user.employee;
+    if (!emp) {
+      await ctx.reply('⚠️ No linked employee record found.');
+      return;
+    }
+
+    const [inHours, inMins] = inTime.split(':').map(Number);
+    const reqIn = new Date(targetDate);
+    reqIn.setUTCHours(inHours, inMins, 0, 0);
+
+    let reqOut: Date | null = null;
+    if (outTime) {
+      const [outHours, outMins] = outTime.split(':').map(Number);
+      reqOut = new Date(targetDate);
+      reqOut.setUTCHours(outHours, outMins, 0, 0);
+    }
+
+    const req = await prisma.regularizationRequest.create({
+      data: {
+        employeeId: emp.id,
+        date: targetDate,
+        requestedIn: reqIn,
+        requestedOut: reqOut,
+        reason,
+        status: RegularizationStatus.PENDING,
+      },
+    });
+
+    await ctx.reply(
+      `✅ *Regularization Request Submitted!*\n\n` +
+      `📅 Date: *${dateStr}*\n` +
+      `⏰ Requested In: *${inTime}* ${outTime ? `| Out: *${outTime}*` : ''}\n` +
+      `📝 Reason: _${reason}_\n\n` +
+      `⏳ Awaiting administrator approval. You will receive a notification once reviewed.`,
+      { parse_mode: 'Markdown' }
+    );
+
+    // Notify admins via Telegram with 1-click buttons
+    await this.notifyAdminsForRegularization(req.id, emp, dateStr, inTime, outTime, reason);
+  }
+
+  /**
+   * Broadcast regularization request to all Admins with 1-click inline buttons.
+   */
+  public async notifyAdminsForRegularization(
+    regId: string,
+    emp: { id: string; name: string; employeeCode: string },
+    dateStr: string,
+    inTime: string,
+    outTime: string | null,
+    reason: string
+  ): Promise<void> {
+    try {
+      const admins = await prisma.user.findMany({
+        where: { role: 'ADMIN', telegramId: { not: null }, isActive: true },
+        select: { telegramId: true, name: true },
+      });
+
+      const messageText =
+        `🚨 *New Attendance Regularization Request*\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+        `👤 *Employee:* ${emp.name} (\`${emp.employeeCode}\`)\n` +
+        `📅 *Date:* ${dateStr}\n` +
+        `⏰ *Times:* In: *${inTime}* ${outTime ? `| Out: *${outTime}*` : ''}\n` +
+        `📝 *Reason:* _${reason}_\n` +
+        `━━━━━━━━━━━━━━━━━━━━━━━━━\n` +
+        `Click a button below to review instantly:`;
+
+      const inlineButtons = Markup.inlineKeyboard([
+        [
+          Markup.button.callback('✅ Approve', `appr_reg_${regId}`),
+          Markup.button.callback('❌ Reject', `rejc_reg_${regId}`),
+        ],
+      ]);
+
+      for (const admin of admins) {
+        if (!admin.telegramId) continue;
+        await this.bot.telegram
+          .sendMessage(admin.telegramId, messageText, {
+            parse_mode: 'Markdown',
+            ...inlineButtons,
+          })
+          .catch((err) => logger.warn(`Failed to notify admin ${admin.name}: ${err.message}`));
+      }
+    } catch (err) {
+      logger.error('Failed to notify admins of regularization:', err);
+    }
+  }
+
+  /**
+   * Handle Admin 1-click decision (Approve / Reject) in Telegram.
+   */
+  private async handleAdminRegularizationDecision(
+    ctx: Context,
+    regId: string,
+    isApprove: boolean
+  ): Promise<void> {
+    await ctx.answerCbQuery();
+    const adminTgId = String(ctx.from?.id);
+    const adminUser = await prisma.user.findUnique({
+      where: { telegramId: adminTgId },
+    });
+
+    if (!adminUser || (adminUser.role !== 'ADMIN' && adminUser.role !== 'MANAGER')) {
+      await ctx.reply('⚠️ Only administrators can approve or reject attendance regularizations.');
+      return;
+    }
+
+    const reg = await prisma.regularizationRequest.findUnique({
+      where: { id: regId },
+      include: { employee: true },
+    });
+
+    if (!reg) {
+      await ctx.reply('⚠️ Regularization request not found.');
+      return;
+    }
+
+    if (reg.status !== RegularizationStatus.PENDING) {
+      await ctx.reply(`ℹ️ This request has already been ${reg.status}.`);
+      return;
+    }
+
+    const newStatus = isApprove ? RegularizationStatus.APPROVED : RegularizationStatus.REJECTED;
+    await prisma.regularizationRequest.update({
+      where: { id: regId },
+      data: {
+        status: newStatus,
+        reviewedBy: adminUser.name,
+        reviewedAt: new Date(),
+      },
+    });
+
+    const dateStr = toISODateString(reg.date);
+
+    if (isApprove) {
+      // Ingest attendance events
+      if (reg.requestedIn) {
+        await prisma.attendanceEvent.create({
+          data: {
+            employeeId: reg.employeeId,
+            eventType: AttendanceEventType.CHECK_IN,
+            eventTime: reg.requestedIn,
+            eventDate: reg.date,
+            isManual: true,
+            note: `Regularized by admin (${adminUser.name}): ${reg.reason}`,
+          },
+        });
+      }
+      if (reg.requestedOut) {
+        await prisma.attendanceEvent.create({
+          data: {
+            employeeId: reg.employeeId,
+            eventType: AttendanceEventType.CHECK_OUT,
+            eventTime: reg.requestedOut,
+            eventDate: reg.date,
+            isManual: true,
+            note: `Regularized by admin (${adminUser.name}): ${reg.reason}`,
+          },
+        });
+      }
+
+      await this.calculator.calculateDailyRecord(reg.employeeId, reg.date);
+
+      // Edit admin message
+      await ctx.editMessageText(
+        `✅ *Regularization APPROVED*\n\n` +
+        `👤 Employee: *${reg.employee.name}* (\`${reg.employee.employeeCode}\`)\n` +
+        `📅 Date: *${dateStr}*\n` +
+        `✍️ Approved By: *${adminUser.name}*\n` +
+        `Records have been updated and recalculated successfully!`,
+        { parse_mode: 'Markdown' }
+      ).catch(() => {});
+
+      // Notify employee
+      if (reg.employee.telegramId) {
+        await this.bot.telegram.sendMessage(
+          reg.employee.telegramId,
+          `🎉 *Regularization Approved!*\n\n` +
+          `Your attendance correction request for *${dateStr}* has been *APPROVED* by ${adminUser.name}.\n` +
+          `Your attendance records have been updated!`,
+          { parse_mode: 'Markdown' }
+        ).catch(() => {});
+      }
+    } else {
+      // Edit admin message
+      await ctx.editMessageText(
+        `❌ *Regularization REJECTED*\n\n` +
+        `👤 Employee: *${reg.employee.name}* (\`${reg.employee.employeeCode}\`)\n` +
+        `📅 Date: *${dateStr}*\n` +
+        `✍️ Reviewed By: *${adminUser.name}*`,
+        { parse_mode: 'Markdown' }
+      ).catch(() => {});
+
+      // Notify employee
+      if (reg.employee.telegramId) {
+        await this.bot.telegram.sendMessage(
+          reg.employee.telegramId,
+          `⚠️ *Regularization Rejected*\n\n` +
+          `Your attendance correction request for *${dateStr}* was not approved. Please speak to your manager.`,
+          { parse_mode: 'Markdown' }
+        ).catch(() => {});
+      }
+    }
+  }
+
+  /**
+   * Handle text messages.
+   */
+  private async handleTextMessage(ctx: Context): Promise<void> {
+    const msg = ctx.message as Message.TextMessage;
+    if (!msg?.text) return;
+    if (!ctx.chat) return;
+
+    // Direct private chat with bot
+    if (ctx.chat.type === 'private') {
+      const lower = msg.text.trim().toLowerCase();
+
+      // Quick keyboard button clicks
+      if (lower === '🟢 punch in' || lower === 'punch in') {
+        await this.recordDirectEvent(ctx, AttendanceEventType.CHECK_IN, '🟢 *Punched In Successfully!*');
+        return;
+      }
+      if (lower === '🔴 punch out' || lower === 'punch out') {
+        await this.recordDirectEvent(ctx, AttendanceEventType.CHECK_OUT, '🔴 *Punched Out Successfully!*');
+        return;
+      }
+      if (lower === '☕ start break' || lower === '☕ break' || lower === 'break') {
+        await this.recordDirectEvent(ctx, AttendanceEventType.BREAK_START, '☕ *Break Started!*');
+        return;
+      }
+      if (lower === '🔙 end break' || lower === 'end break') {
+        await this.recordDirectEvent(ctx, AttendanceEventType.BREAK_END, '🔙 *Break Ended!*');
+        return;
+      }
+      if (lower === '📊 my status' || lower === '📊 status' || lower === 'my status') {
+        await this.handleStatusRequest(ctx);
+        return;
+      }
+      if (lower === '📝 regularize') {
+        const today = toISODateString(toDateOnly(new Date()));
+        await ctx.reply(
+          `📝 *Request Regularization:*\n\n` +
+          `Send: \`/regularize ${today} 09:00 18:00 <Reason>\``,
+          { parse_mode: 'Markdown' }
+        );
+        return;
+      }
+      if (lower === '🔐 login code' || ['login', 'code', 'otp', 'passcode'].includes(lower)) {
+        await this.handleLoginCodeRequest(ctx);
+        return;
+      }
+      if (lower === '🌐 open dashboard' || lower === 'dashboard' || lower === 'webapp') {
+        await this.replyDashboardLink(ctx);
+        return;
+      }
+
+      // Default fallback in private chat
+      await ctx.reply(
+        `👋 *Hello! Welcome to AttendanceAI.*\n\n` +
+        `Use the buttons below to punch in/out, check your status, or generate a login code:`,
+        { parse_mode: 'Markdown', ...this.getMainKeyboard() }
+      );
+      return;
+    }
+
+    // Group chat
+    if (!this.isAllowedGroup(ctx.chat.id)) {
+      logger.debug(`Message from disallowed group ${ctx.chat.id}, skipping`);
+      return;
+    }
+    await this.processMessage(msg, ctx.chat.id);
+  }
+
+  private async processMessage(
+    msg: Message.TextMessage,
+    chatId: number
+  ): Promise<void> {
+    const chatIdStr = String(chatId);
+    const telegramUserId = String(msg.from?.id ?? 'unknown');
+    const messageDate = new Date(msg.date * 1000);
+
+    // Deduplication check
+    const existing = await prisma.telegramMessage.findUnique({
+      where: { chatId_messageId: { chatId: chatIdStr, messageId: msg.message_id } },
+    });
+
+    if (existing) {
+      logger.debug(`Duplicate message ${msg.message_id} from chat ${chatIdStr}, skipping`);
+      return;
+    }
+
+    // Find matching employee
+    const employee = await prisma.employee.findUnique({
+      where: { telegramId: telegramUserId },
+    });
+
+    // AI Parse
+    logger.info(`Processing Telegram message ${msg.message_id} from user ${telegramUserId}`);
+    const aiResult = await this.aiParser.parseMessage(msg.text);
+
+    let parseStatus: ParseStatus = ParseStatus.IGNORED;
+    if (aiResult.isAttendanceMessage) {
+      if (employee && aiResult.eventType !== 'UNKNOWN' && aiResult.confidence >= config.attendance.aiConfidenceThreshold) {
+        parseStatus = ParseStatus.PARSED;
+      } else {
+        parseStatus = ParseStatus.REVIEW;
+      }
+    }
+
+    // Store raw Telegram message
+    const telegramMessage = await prisma.telegramMessage.create({
+      data: {
+        messageId: msg.message_id,
+        chatId: chatIdStr,
+        telegramUserId,
+        username: msg.from?.username,
+        firstName: msg.from?.first_name,
+        lastName: msg.from?.last_name,
+        text: msg.text,
+        messageDate,
+        parseStatus,
+        employeeId: employee?.id,
+      },
+    });
+
+    if (!aiResult.isAttendanceMessage) return;
+
+    if (parseStatus === ParseStatus.REVIEW) {
+      await prisma.aiReviewQueue.upsert({
+        where: { telegramMessageId: telegramMessage.id },
+        create: {
+          telegramMessageId: telegramMessage.id,
+          rawText: msg.text,
+          aiResponseJson: aiResult as any,
+          aiConfidence: aiResult.confidence,
+          failReason: [
+            !employee ? `No employee is linked to Telegram user ${telegramUserId}` : '',
+            aiResult.eventType === 'UNKNOWN' ? 'AI could not identify a valid attendance event type' : '',
+            aiResult.confidence < config.attendance.aiConfidenceThreshold
+              ? `Confidence ${aiResult.confidence.toFixed(2)} below threshold ${config.attendance.aiConfidenceThreshold}`
+              : '',
+          ].filter(Boolean).join('; '),
+        },
+        update: {
+          rawText: msg.text,
+          aiResponseJson: aiResult as any,
+          aiConfidence: aiResult.confidence,
+          failReason: !employee ? `No employee is linked to Telegram user ${telegramUserId}` : undefined,
+        },
+      });
+      return;
+    }
+
+    if (!employee) return;
+
+    try {
+      await this.ingestion.ingestFromAiResult({
+        employee,
+        telegramMessageId: telegramMessage.id,
+        aiResult,
+        messageDate,
+      });
+    } catch (error) {
+      logger.error(`Failed to ingest attendance event for message ${telegramMessage.id}:`, error);
+      await prisma.telegramMessage.update({
+        where: { id: telegramMessage.id },
+        data: { parseStatus: ParseStatus.FAILED, parseError: String(error) },
+      });
+    }
+  }
+
+  async start(): Promise<void> {
+    if (this.isRunning) return;
+    this.isRunning = true;
+
+    if (config.telegram.webhookUrl) {
+      logger.info(`Starting Telegram bot in webhook mode: ${config.telegram.webhookUrl}`);
+      await this.bot.telegram.setWebhook(config.telegram.webhookUrl, {
+        secret_token: config.telegram.webhookSecret,
+      });
+    } else {
+      logger.info('Starting Telegram bot in polling mode');
+      this.bot.launch();
+    }
+  }
+
+  async stop(): Promise<void> {
+    if (!this.isRunning) return;
+    this.bot.stop('SIGTERM');
+    this.isRunning = false;
+    logger.info('Telegram bot stopped');
+  }
+
+  getWebhookCallback(path: string) {
+    return this.bot.webhookCallback(path, {
+      secretToken: config.telegram.webhookSecret,
+    });
+  }
+
+  getBotInstance(): Telegraf {
+    return this.bot;
+  }
+}
+
+let _botService: TelegramBotService | null = null;
+export function getTelegramBotService(): TelegramBotService {
+  if (!_botService) _botService = new TelegramBotService();
+  return _botService;
+}

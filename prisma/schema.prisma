@@ -1,0 +1,362 @@
+// ─────────────────────────────────────────────────────────────────────────────
+// Prisma Schema — AI-Powered Telegram Attendance Management System
+// ─────────────────────────────────────────────────────────────────────────────
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+ url       = env("DATABASE_URL")
+ directUrl = env("DIRECT_URL")
+}
+
+// ─── Enums ───────────────────────────────────────────────────────────────────
+
+enum UserRole {
+  ADMIN
+  MANAGER
+  VIEWER
+}
+
+enum Weekday {
+  MONDAY
+  TUESDAY
+  WEDNESDAY
+  THURSDAY
+  FRIDAY
+  SATURDAY
+  SUNDAY
+}
+
+enum AttendanceEventType {
+  CHECK_IN
+  CHECK_OUT
+  LEAVE
+  PERMISSION_EARLY_OUT
+  PERMISSION_LATE_IN
+  PERMISSION_ABSENCE
+  BREAK_START
+  BREAK_END
+  UNKNOWN
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LEAVE
+  PERMISSION
+  HOLIDAY
+  WEEKEND
+  PENDING // Day not yet ended, no conclusion
+}
+
+enum LeaveType {
+  ANNUAL_LEAVE
+  SICK_LEAVE
+  EMERGENCY_LEAVE
+  UNPAID_LEAVE
+  COMPENSATORY_LEAVE
+  MATERNITY_LEAVE
+  PATERNITY_LEAVE
+  OTHER
+}
+
+enum ReviewStatus {
+  PENDING
+  APPROVED
+  REJECTED
+  AUTO_APPROVED // Approved automatically by high-confidence AI
+}
+
+enum RegularizationStatus {
+  PENDING
+  APPROVED
+  REJECTED
+}
+
+enum ParseStatus {
+  PARSED        // Successfully parsed
+  REVIEW        // Sent to admin review (low confidence)
+  IGNORED       // Not an attendance message
+  FAILED        // Parse error
+  DUPLICATE     // Already processed (duplicate message)
+}
+
+// ─── Users (Portal Auth) ─────────────────────────────────────────────────────
+
+model User {
+  id           String   @id @default(cuid())
+  email        String   @unique
+  passwordHash String?  @map("password_hash")
+  name         String
+  role         UserRole @default(VIEWER)
+  telegramId   String?  @unique @map("telegram_id")
+  employeeId   String?  @map("employee_id")
+  usualTimeIn  String?  @map("usual_time_in")  // "HH:MM" e.g. "09:00"
+  usualTimeOut String?  @map("usual_time_out") // "HH:MM" e.g. "18:00"
+  graceMinutes Int?     @default(5) @map("grace_minutes")
+  isActive     Boolean  @default(true) @map("is_active")
+  lastLoginAt  DateTime? @map("last_login_at")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  reviewActions AiReviewQueue[] @relation("ReviewedBy")
+  employee      Employee?       @relation(fields: [employeeId], references: [id])
+
+  @@map("users")
+}
+
+// ─── Employees ───────────────────────────────────────────────────────────────
+
+model Employee {
+  id              String    @id @default(cuid())
+  name            String
+  employeeCode    String    @unique @map("employee_code")
+  telegramId      String?   @unique @map("telegram_id")  // Telegram user ID (string because it can be large)
+  telegramUsername String?  @map("telegram_username")    // @username (can change, non-unique)
+  email           String?   @unique
+  phone           String?
+  department      String?
+  position        String?
+  isActive        Boolean   @default(true) @map("is_active")
+  joinedAt        DateTime  @default(now()) @map("joined_at")
+  createdAt       DateTime  @default(now()) @map("created_at")
+  updatedAt       DateTime  @updatedAt @map("updated_at")
+
+  // Relations
+  workSchedules     WorkSchedule[]
+  attendanceRecords AttendanceRecord[]
+  attendanceEvents  AttendanceEvent[]
+  leavePermissions  LeavePermission[]
+  telegramMessages  TelegramMessage[]
+  users             User[]
+  regularizations   RegularizationRequest[]
+
+  @@map("employees")
+}
+
+// ─── Work Schedules ──────────────────────────────────────────────────────────
+// Each row = one weekday config for one employee.
+// An employee has up to 7 rows (one per weekday).
+
+model WorkSchedule {
+  id              String   @id @default(cuid())
+  employeeId      String   @map("employee_id")
+  weekday         Weekday
+  isWorkday       Boolean  @default(true) @map("is_workday")
+  scheduledInTime String   @map("scheduled_in_time")  // "HH:MM" 24h format
+  scheduledOutTime String  @map("scheduled_out_time") // "HH:MM" 24h format
+  isOvernightShift Boolean @default(false) @map("is_overnight_shift") // OUT is next calendar day
+  graceMinutes    Int      @default(5) @map("grace_minutes") // Late grace period
+  createdAt       DateTime @default(now()) @map("created_at")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  // Relations
+  employee Employee @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@unique([employeeId, weekday])
+  @@map("work_schedules")
+}
+
+// ─── Telegram Messages (Immutable Audit Log) ─────────────────────────────────
+
+model TelegramMessage {
+  id            String      @id @default(cuid())
+  messageId     Int         @map("message_id")        // Telegram message_id
+  chatId        String      @map("chat_id")            // Telegram chat/group ID
+  telegramUserId String     @map("telegram_user_id")  // Sender's Telegram user ID
+  username      String?     @map("username")
+  firstName     String?     @map("first_name")
+  lastName      String?     @map("last_name")
+  text          String
+  messageDate   DateTime    @map("message_date")       // Telegram server timestamp
+  receivedAt    DateTime    @default(now()) @map("received_at")
+  parseStatus   ParseStatus @default(PARSED) @map("parse_status")
+  parseError    String?     @map("parse_error")
+
+  // Relations
+  employeeId       String?          @map("employee_id")
+  employee         Employee?        @relation(fields: [employeeId], references: [id], onDelete: SetNull)
+  attendanceEvents AttendanceEvent[]
+  aiReviewQueue    AiReviewQueue?
+
+  @@unique([chatId, messageId])  // Deduplication key
+  @@index([telegramUserId])
+  @@index([messageDate])
+  @@map("telegram_messages")
+}
+
+// ─── Attendance Events (Individual IN/OUT/LEAVE etc.) ────────────────────────
+
+model AttendanceEvent {
+  id              String              @id @default(cuid())
+  employeeId      String              @map("employee_id")
+  telegramMessageId String?           @map("telegram_message_id")
+  eventType       AttendanceEventType @map("event_type")
+  eventTime       DateTime            @map("event_time")  // The actual clock time
+  eventDate       DateTime            @map("event_date")  // Date only (normalized to midnight UTC)
+  rawTimeText     String?             @map("raw_time_text") // e.g., "8.36(-6)"
+  offsetMinutes   Int?                @map("offset_minutes") // e.g., -6 from "8.36(-6)"
+  aiConfidence    Float?              @map("ai_confidence")
+  isManual        Boolean             @default(false) @map("is_manual") // Admin manually added
+  isDeleted       Boolean             @default(false) @map("is_deleted")
+  deletedAt       DateTime?           @map("deleted_at")
+  deletedReason   String?             @map("deleted_reason")
+  note            String?
+  latitude        Float?
+  longitude       Float?
+  locationName    String?             @map("location_name")
+  photoUrl        String?             @map("photo_url")
+  createdAt       DateTime            @default(now()) @map("created_at")
+  updatedAt       DateTime            @updatedAt @map("updated_at")
+
+  // Relations
+  employee        Employee         @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  telegramMessage TelegramMessage? @relation(fields: [telegramMessageId], references: [id], onDelete: SetNull)
+  auditLogs       AttendanceEventAudit[]
+
+  @@index([employeeId, eventDate])
+  @@index([eventDate])
+  @@unique([telegramMessageId]) // one parsed attendance event per Telegram message
+  @@map("attendance_events")
+}
+
+// ─── Attendance Event Audit Log ───────────────────────────────────────────────
+
+model AttendanceEventAudit {
+  id          String   @id @default(cuid())
+  eventId     String   @map("event_id")
+  changedBy   String   @map("changed_by")  // User ID or "SYSTEM" or "AI"
+  changeNote  String?  @map("change_note")
+  beforeJson  Json     @map("before_json") // Snapshot before change
+  afterJson   Json     @map("after_json")  // Snapshot after change
+  createdAt   DateTime @default(now()) @map("created_at")
+
+  // Relations
+  event AttendanceEvent @relation(fields: [eventId], references: [id], onDelete: Cascade)
+
+  @@index([eventId])
+  @@map("attendance_event_audit")
+}
+
+// ─── Attendance Records (Daily Summary) ──────────────────────────────────────
+
+model AttendanceRecord {
+  id                 String           @id @default(cuid())
+  employeeId         String           @map("employee_id")
+  date               DateTime         @map("date")            // Normalized to midnight UTC
+  status             AttendanceStatus @default(PENDING)
+  firstCheckIn       DateTime?        @map("first_check_in")
+  lastCheckOut       DateTime?        @map("last_check_out")
+  workingMinutes     Int?             @map("working_minutes")
+  scheduledMinutes   Int?             @map("scheduled_minutes")
+  lateMinutes        Int              @default(0) @map("late_minutes")
+  earlyDepartureMinutes Int           @default(0) @map("early_departure_minutes")
+  overtimeMinutes    Int              @default(0) @map("overtime_minutes")
+  hasMissingIn       Boolean          @default(false) @map("has_missing_in")
+  hasMissingOut      Boolean          @default(false) @map("has_missing_out")
+  note               String?
+  calculatedAt       DateTime?        @map("calculated_at")
+  createdAt          DateTime         @default(now()) @map("created_at")
+  updatedAt          DateTime         @updatedAt @map("updated_at")
+
+  // Relations
+  employee         Employee          @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  leavePermissions LeavePermission[]
+
+  @@unique([employeeId, date])
+  @@index([date])
+  @@index([employeeId])
+  @@map("attendance_records")
+}
+
+// ─── Leave & Permissions ──────────────────────────────────────────────────────
+
+model LeavePermission {
+  id                 String       @id @default(cuid())
+  employeeId         String       @map("employee_id")
+  attendanceRecordId String?      @map("attendance_record_id")
+  date               DateTime
+  type               LeaveType
+  description        String?
+  isFullDay          Boolean      @default(true) @map("is_full_day")
+  startTime          String?      @map("start_time") // "HH:MM" if partial
+  endTime            String?      @map("end_time")   // "HH:MM" if partial
+  status             ReviewStatus @default(PENDING)
+  approvedBy         String?      @map("approved_by")
+  approvedAt         DateTime?    @map("approved_at")
+  createdAt          DateTime     @default(now()) @map("created_at")
+  updatedAt          DateTime     @updatedAt @map("updated_at")
+
+  // Relations
+  employee         Employee          @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+  attendanceRecord AttendanceRecord? @relation(fields: [attendanceRecordId], references: [id], onDelete: SetNull)
+
+  @@index([employeeId, date])
+  @@map("leave_permissions")
+}
+
+// ─── AI Review Queue ──────────────────────────────────────────────────────────
+
+model AiReviewQueue {
+  id               String       @id @default(cuid())
+  telegramMessageId String      @unique @map("telegram_message_id")
+  rawText          String       @map("raw_text")
+  aiResponseJson   Json         @map("ai_response_json")  // Full AI output
+  aiConfidence     Float        @map("ai_confidence")
+  failReason       String?      @map("fail_reason")
+  status           ReviewStatus @default(PENDING)
+  reviewedById     String?      @map("reviewed_by_id")
+  reviewNote       String?      @map("review_note")
+  reviewedAt       DateTime?    @map("reviewed_at")
+  createdAt        DateTime     @default(now()) @map("created_at")
+  updatedAt        DateTime     @updatedAt @map("updated_at")
+
+  // Relations
+  telegramMessage TelegramMessage @relation(fields: [telegramMessageId], references: [id], onDelete: Cascade)
+  reviewedBy      User?           @relation("ReviewedBy", fields: [reviewedById], references: [id], onDelete: SetNull)
+
+  @@index([status])
+  @@map("ai_review_queue")
+}
+
+// ─── Telegram Login Codes ───────────────────────────────────────────────────
+
+model TelegramLoginCode {
+  id         String   @id @default(cuid())
+  telegramId String   @map("telegram_id")
+  code       String
+  expiresAt  DateTime @map("expires_at")
+  used       Boolean  @default(false)
+  createdAt  DateTime @default(now()) @map("created_at")
+
+  @@index([telegramId, code])
+  @@map("telegram_login_codes")
+}
+
+// ─── Attendance Regularization Requests ───────────────────────────────────────
+
+model RegularizationRequest {
+  id             String               @id @default(cuid())
+  employeeId     String               @map("employee_id")
+  date           DateTime             @map("date") // Day being regularized (midnight UTC)
+  requestedIn    DateTime?            @map("requested_in")
+  requestedOut   DateTime?            @map("requested_out")
+  reason         String
+  status         RegularizationStatus @default(PENDING)
+  reviewedBy     String?              @map("reviewed_by")
+  reviewedAt     DateTime?            @map("reviewed_at")
+  reviewNote     String?              @map("review_note")
+  createdAt      DateTime             @default(now()) @map("created_at")
+  updatedAt      DateTime             @updatedAt @map("updated_at")
+
+  // Relations
+  employee       Employee             @relation(fields: [employeeId], references: [id], onDelete: Cascade)
+
+  @@index([employeeId, date])
+  @@index([status])
+  @@map("regularization_requests")
+}
