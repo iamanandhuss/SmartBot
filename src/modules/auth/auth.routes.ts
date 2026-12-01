@@ -2,14 +2,23 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { body } from 'express-validator';
 import { AuthService } from './auth.service';
 import { validate } from '../../middleware/validate.middleware';
-import { authenticate, requireRole } from '../../middleware/auth.middleware';
-import { UserRole } from '@prisma/client';
+import { authenticate } from '../../middleware/auth.middleware';
 import { sendSuccess, sendCreated } from '../../utils/response.utils';
 
 const router = Router();
 const authService = new AuthService();
 
-// POST /auth/register
+// GET /auth/setup-status - Check if initial administrator account exists
+router.get('/setup-status', async (_req: Request, res: Response, next: NextFunction) => {
+  try {
+    const status = await authService.getSetupStatus();
+    sendSuccess(res, status);
+  } catch (err) {
+    next(err);
+  }
+});
+
+// POST /auth/register (bootstrap single admin only)
 router.post(
   '/register',
   [
@@ -63,66 +72,19 @@ router.post(
   }
 );
 
-// ─── Telegram Authentication Routes ──────────────────────────────────────────
-
-// GET /auth/telegram/employees - Admin/Manager list of employees with linked Telegram IDs
-router.get(
-  '/telegram/employees',
-  authenticate,
-  requireRole(UserRole.ADMIN, UserRole.MANAGER),
-  async (_req: Request, res: Response, next: NextFunction) => {
-    try {
-      const list = await authService.getLinkedTelegramEmployees();
-      sendSuccess(res, list);
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// POST /auth/telegram/widget - Official Telegram Login Widget callback
+// POST /auth/passkey-login - Staff sign-in using Employee Code and short Passkey
 router.post(
-  '/telegram/widget',
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const result = await authService.telegramWidgetLogin(req.body);
-      sendSuccess(res, result);
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// POST /auth/telegram/send-code - Request 6-digit OTP code to Telegram chat
-router.post(
-  '/telegram/send-code',
-  [body('identifier').trim().notEmpty().withMessage('Telegram User ID, @username, or linked phone is required')],
-  validate,
-  async (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const result = await authService.requestTelegramLoginCode(req.body.identifier);
-      sendSuccess(res, result);
-    } catch (err) {
-      next(err);
-    }
-  }
-);
-
-// POST /auth/telegram/verify-code - Verify 6-digit OTP code (with optional telegramId/identifier)
-router.post(
-  '/telegram/verify-code',
+  '/passkey-login',
   [
-    body('telegramId').optional({ values: 'falsy' }).trim().isString(),
-    body('identifier').optional({ values: 'falsy' }).trim().isString(),
-    body('code').trim().matches(/^\d{6}$/).withMessage('Valid 6-digit code is required'),
+    body('employeeCode').trim().notEmpty().withMessage('Employee Code is required'),
+    body('passkey').trim().notEmpty().withMessage('Passkey is required'),
   ],
   validate,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const result = await authService.verifyTelegramLoginCode({
-        telegramId: req.body.telegramId,
-        identifier: req.body.identifier,
-        code: req.body.code,
+      const result = await authService.loginWithPasskey({
+        employeeCode: req.body.employeeCode,
+        passkey: req.body.passkey,
       });
       sendSuccess(res, result);
     } catch (err) {

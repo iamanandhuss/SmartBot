@@ -1,6 +1,9 @@
 jest.mock('../../src/config/database', () => ({
   prisma: {
     $transaction: jest.fn(),
+    user: {
+      count: jest.fn(),
+    },
   },
 }));
 
@@ -16,20 +19,21 @@ jest.mock('../../src/config/env', () => ({
     },
   },
 }));
-jest.mock('../../src/config/logger', () => ({ logger: { info: jest.fn() } }));
+jest.mock('../../src/config/logger', () => ({ logger: { info: jest.fn(), warn: jest.fn() } }));
 
 import { prisma } from '../../src/config/database';
 import { AuthService } from '../../src/modules/auth/auth.service';
-import { UserRole } from '../../src/types/prisma-shim';
+import { UserRole } from '@prisma/client';
 
 const mockTransaction = prisma.$transaction as jest.Mock;
+const mockUserCount = prisma.user.count as jest.Mock;
 
-describe('AuthService.register', () => {
+describe('AuthService.register (single-admin policy)', () => {
   const service = new AuthService();
 
   beforeEach(() => jest.clearAllMocks());
 
-  it('grants administrator only to the first account', async () => {
+  it('grants administrator only to the bootstrap account when zero users exist', async () => {
     const tx = {
       user: {
         findUnique: jest.fn().mockResolvedValue(null),
@@ -41,30 +45,43 @@ describe('AuthService.register', () => {
     };
     mockTransaction.mockImplementation((callback) => callback(tx));
 
-    const result = await service.register({ email: 'first@example.com', password: 'password', name: 'First' });
+    const result = await service.register({
+      email: 'admin@example.com',
+      password: 'password123',
+      name: 'Single Admin',
+    });
 
     expect(tx.user.create.mock.calls[0][0].data.role).toBe(UserRole.ADMIN);
     expect(result.user.role).toBe(UserRole.ADMIN);
     expect(mockTransaction.mock.calls[0][1]).toEqual({ isolationLevel: 'Serializable' });
   });
 
-  it('assigns viewer to later registrations regardless of extra client fields', async () => {
+  it('rejects any second public registration once an administrator exists', async () => {
     const tx = {
       user: {
         findUnique: jest.fn().mockResolvedValue(null),
         count: jest.fn().mockResolvedValue(1),
-        create: jest.fn().mockImplementation(({ data }) => Promise.resolve({
-          id: 'second-user', ...data,
-        })),
+        create: jest.fn(),
       },
     };
     mockTransaction.mockImplementation((callback) => callback(tx));
 
-    const result = await service.register({
-      email: 'second@example.com', password: 'password', name: 'Second', role: UserRole.ADMIN,
-    } as any);
+    await expect(
+      service.register({
+        email: 'second@example.com',
+        password: 'password123',
+        name: 'Second',
+      })
+    ).rejects.toThrow(/Only one administrator account is allowed/);
 
-    expect(tx.user.create.mock.calls[0][0].data.role).toBe(UserRole.VIEWER);
-    expect(result.user.role).toBe(UserRole.VIEWER);
+    expect(tx.user.create).not.toHaveBeenCalled();
+  });
+
+  it('reports setup status from existing ADMIN user count', async () => {
+    mockUserCount.mockResolvedValueOnce(0).mockResolvedValueOnce(1);
+
+    await expect(service.getSetupStatus()).resolves.toEqual({ hasAdmin: false });
+    await expect(service.getSetupStatus()).resolves.toEqual({ hasAdmin: true });
+    expect(mockUserCount).toHaveBeenCalledWith({ where: { role: UserRole.ADMIN } });
   });
 });

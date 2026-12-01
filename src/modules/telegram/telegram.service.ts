@@ -44,9 +44,83 @@ export class TelegramBotService {
       ['🟢 Punch In', '🔴 Punch Out'],
       ['☕ Start Break', '🔙 End Break'],
       ['📊 My Status', '📝 Regularize'],
-      ['🔐 Login Code', '🌐 Open Dashboard'],
-      [Markup.button.contactRequest('📱 Link Phone Number')],
+      ['🌐 Open Dashboard'],
     ]).resize();
+  }
+
+  /**
+   * Look up an active admin-created employee linked by Telegram ID or @username.
+   * Never auto-creates new accounts from Telegram interactions.
+   */
+  private async resolveLinkedEmployee(tgId?: string | number, username?: string) {
+    const cleanId = tgId ? String(tgId).trim() : '';
+    const cleanUsername = username?.trim().replace(/^@/, '') || '';
+
+    if (cleanId && cleanId !== 'unknown') {
+      const byId = await prisma.employee.findUnique({
+        where: { telegramId: cleanId },
+        include: {
+          workSchedules: true,
+          users: {
+            select: { usualTimeIn: true, usualTimeOut: true },
+            take: 1,
+          },
+        },
+      });
+      if (byId && byId.isActive) {
+        if (cleanUsername && byId.telegramUsername !== cleanUsername) {
+          await prisma.employee
+            .update({ where: { id: byId.id }, data: { telegramUsername: cleanUsername } })
+            .catch(() => {});
+        }
+        return byId;
+      }
+      if (byId && !byId.isActive) return null;
+    }
+
+    if (cleanUsername) {
+      const byUsername = await prisma.employee.findFirst({
+        where: {
+          telegramUsername: { equals: cleanUsername, mode: 'insensitive' },
+          isActive: true,
+        },
+        include: {
+          workSchedules: true,
+          users: {
+            select: { usualTimeIn: true, usualTimeOut: true },
+            take: 1,
+          },
+        },
+      });
+
+      if (byUsername) {
+        if (cleanId && cleanId !== 'unknown' && !byUsername.telegramId) {
+          await prisma.$transaction(async (tx) => {
+            await tx.employee.update({
+              where: { id: byUsername.id },
+              data: { telegramId: cleanId },
+            });
+            await tx.user.updateMany({
+              where: { employeeId: byUsername.id },
+              data: { telegramId: cleanId },
+            });
+          }).catch(() => {});
+        }
+        return byUsername;
+      }
+    }
+
+    return null;
+  }
+
+  private async replyUnlinkedTelegram(ctx: Context, tgId: string): Promise<void> {
+    await ctx.reply(
+      `ℹ️ *Telegram Account Not Linked*\n\n` +
+      `🆔 *Your Telegram ID:* \`${tgId}\`\n` +
+      `Web portal sign-in uses your *Employee Code & Passkey* created by your Administrator.\n\n` +
+      `If you need Telegram punch alerts, share your Telegram ID or \`@username\` with your Admin so they can link it to your profile.`,
+      { parse_mode: 'Markdown' }
+    );
   }
 
   private getFrontendUrl(): string {
@@ -136,27 +210,22 @@ export class TelegramBotService {
     // ── Command: /start ────────────────────────────────────────────────────
     this.bot.command('start', async (ctx) => {
       const tgId = String(ctx.from?.id);
-      const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
-      const startArg = (ctx.message as Message.TextMessage)?.text?.trim().split(/\s+/)[1]?.toLowerCase();
-      const { AuthService } = await import('../auth/auth.service');
-      const auth = new AuthService();
-      const authRes = await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
+      const emp = await this.resolveLinkedEmployee(tgId, ctx.from?.username);
 
-      const emp = authRes.user.employee;
-      const statusText = emp ? `✅ Connected as *${emp.name}* (${emp.employeeCode})` : `✅ Account created`;
-      await ctx.reply(
-        `👋 *Welcome to AttendanceAI!*\n\n` +
-        `🆔 *Your Telegram User ID:* \`${tgId}\`\n` +
-        `👤 *Telegram Username:* ${ctx.from?.username ? '@' + ctx.from.username : 'None'}\n` +
-        `📋 *Account Status:* ${statusText}\n\n` +
-        `👇 *Use the buttons below to Punch In, Punch Out, get a Web Login Code, or Link your Phone Number:*`,
-        { parse_mode: 'Markdown', ...this.getMainKeyboard() }
-      );
-
-      if (startArg === 'login' || startArg === 'web' || startArg === 'auth') {
-        await this.issueAndSendLoginCode(ctx, tgId, auth);
+      if (!emp) {
+        await this.replyUnlinkedTelegram(ctx, tgId);
         return;
       }
+
+      const groupLabel = emp.department ? ` • ${emp.department}` : '';
+      await ctx.reply(
+        `👋 *Welcome to AttendanceAI!*\n\n` +
+        `👤 *Employee:* *${emp.name}* (\`${emp.employeeCode}\`${groupLabel})\n` +
+        `🆔 *Telegram ID:* \`${tgId}\`\n\n` +
+        `Web sign-in uses your *Employee Code* (\`${emp.employeeCode}\`) and the *Passkey* set by your Administrator.\n` +
+        `👇 *Use the buttons below to Punch In, Punch Out, or check status:*`,
+        { parse_mode: 'Markdown', ...this.getMainKeyboard() }
+      );
 
       await ctx.reply(`⚡ *Quick Punch Actions:*`, {
         parse_mode: 'Markdown',
@@ -180,18 +249,21 @@ export class TelegramBotService {
     // ── Command: /id, /whoami, /myid ───────────────────────────────────────
     this.bot.command(['id', 'whoami', 'myid'], async (ctx) => {
       const tgId = String(ctx.from?.id);
-      const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
-      const { AuthService } = await import('../auth/auth.service');
-      const auth = new AuthService();
-      const authRes = await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
+      const emp = await this.resolveLinkedEmployee(tgId, ctx.from?.username);
+      if (!emp) {
+        await this.replyUnlinkedTelegram(ctx, tgId);
+        return;
+      }
 
-      const emp = authRes.user.employee;
-      const statusText = emp ? `✅ Connected as *${emp.name}* (${emp.employeeCode})` : '✅ Connected';
+      const usualIn = emp.users?.[0]?.usualTimeIn || emp.workSchedules?.find((s) => s.isWorkday)?.scheduledInTime || '09:00';
+      const usualOut = emp.users?.[0]?.usualTimeOut || emp.workSchedules?.find((s) => s.isWorkday)?.scheduledOutTime || '18:00';
+
       await ctx.reply(
         `🆔 *Your Telegram ID:* \`${tgId}\`\n` +
         `👤 *Username:* ${ctx.from?.username ? '@' + ctx.from.username : 'None'}\n` +
-        `📋 *Account:* ${statusText}\n` +
-        `⏰ *Usual Hours:* ${authRes.user.usualTimeIn || '09:00'} - ${authRes.user.usualTimeOut || '18:00'}`,
+        `📋 *Account:* ✅ *${emp.name}* (\`${emp.employeeCode}\`)\n` +
+        `🏷 *Group:* ${emp.department || 'General'}\n` +
+        `⏰ *Usual Hours:* ${usualIn} - ${usualOut}`,
         { parse_mode: 'Markdown' }
       );
     });
@@ -272,7 +344,7 @@ export class TelegramBotService {
       await this.handleAdminRegularizationDecision(ctx, regId, false);
     });
 
-    // ── Contact Sharing Handler (Links user's own verified phone number) ──
+    // ── Contact Sharing Handler (Updates phone only for already-linked employee) ──
     this.bot.on('contact', async (ctx) => {
       const contact = ctx.message.contact;
       const tgId = String(ctx.from?.id || '');
@@ -280,34 +352,27 @@ export class TelegramBotService {
 
       if (!contact.user_id || String(contact.user_id) !== tgId) {
         await ctx.reply(
-          `⚠️ Please tap the *📱 Link Phone Number* keyboard button to share your own Telegram phone number.`,
-          { parse_mode: 'Markdown', ...this.getMainKeyboard() }
+          `⚠️ Please share your own Telegram contact card.`,
+          { parse_mode: 'Markdown' }
         );
         return;
       }
 
-      const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
-      const { AuthService } = await import('../auth/auth.service');
-      const auth = new AuthService();
-      const authRes = await auth.findOrCreateUserForTelegram(tgId, {
-        name,
-        username: ctx.from?.username,
-        phone: contact.phone_number,
-      });
-
-      if (authRes.user.employee?.id) {
-        await prisma.employee.update({
-          where: { id: authRes.user.employee.id },
-          data: { phone: contact.phone_number },
-        });
+      const emp = await this.resolveLinkedEmployee(tgId, ctx.from?.username);
+      if (!emp) {
+        await this.replyUnlinkedTelegram(ctx, tgId);
+        return;
       }
 
-      const emp = authRes.user.employee;
+      await prisma.employee.update({
+        where: { id: emp.id },
+        data: { phone: contact.phone_number },
+      });
+
       await ctx.reply(
-        `✅ *Phone Number Linked Successfully!*\n\n` +
+        `✅ *Phone Number Updated!*\n\n` +
         `📱 *Phone:* \`${contact.phone_number}\`\n` +
-        `👤 *Account:* ${emp ? `*${emp.name}* (\`${emp.employeeCode}\`)` : `*${authRes.user.name}*`}\n\n` +
-        `You can now enter your phone number on the web login page to receive a 6-digit login code here!`,
+        `👤 *Employee:* *${emp.name}* (\`${emp.employeeCode}\`)`,
         { parse_mode: 'Markdown', ...this.getMainKeyboard() }
       );
     });
@@ -316,16 +381,10 @@ export class TelegramBotService {
     this.bot.on('location', async (ctx) => {
       const loc = ctx.message.location;
       const tgId = String(ctx.from?.id);
-      const { AuthService } = await import('../auth/auth.service');
-      const auth = new AuthService();
-      const authRes = await auth.findOrCreateUserForTelegram(tgId, {
-        name: [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' '),
-        username: ctx.from?.username,
-      });
+      const emp = await this.resolveLinkedEmployee(tgId, ctx.from?.username);
 
-      const emp = authRes.user.employee;
       if (!emp) {
-        await ctx.reply('⚠️ No employee record found.');
+        await this.replyUnlinkedTelegram(ctx, tgId);
         return;
       }
 
@@ -362,16 +421,10 @@ export class TelegramBotService {
       const photo = ctx.message.photo[ctx.message.photo.length - 1]; // Highest resolution
       const caption = (ctx.message as any).caption || 'Photo Check-In';
       const tgId = String(ctx.from?.id);
-      const { AuthService } = await import('../auth/auth.service');
-      const auth = new AuthService();
-      const authRes = await auth.findOrCreateUserForTelegram(tgId, {
-        name: [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' '),
-        username: ctx.from?.username,
-      });
+      const emp = await this.resolveLinkedEmployee(tgId, ctx.from?.username);
 
-      const emp = authRes.user.employee;
       if (!emp) {
-        await ctx.reply('⚠️ No employee record found.');
+        await this.replyUnlinkedTelegram(ctx, tgId);
         return;
       }
 
@@ -437,14 +490,10 @@ export class TelegramBotService {
     successHeadline: string
   ): Promise<void> {
     const tgId = String(ctx.from?.id);
-    const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
-    const { AuthService } = await import('../auth/auth.service');
-    const auth = new AuthService();
-    const authRes = await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
+    const emp = await this.resolveLinkedEmployee(tgId, ctx.from?.username);
 
-    const emp = authRes.user.employee;
     if (!emp) {
-      await ctx.reply('⚠️ No linked employee record found for your account.');
+      await this.replyUnlinkedTelegram(ctx, tgId);
       return;
     }
 
@@ -493,14 +542,10 @@ export class TelegramBotService {
    */
   private async handleStatusRequest(ctx: Context): Promise<void> {
     const tgId = String(ctx.from?.id);
-    const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
-    const { AuthService } = await import('../auth/auth.service');
-    const auth = new AuthService();
-    const authRes = await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
+    const emp = await this.resolveLinkedEmployee(tgId, ctx.from?.username);
 
-    const emp = authRes.user.employee;
     if (!emp) {
-      await ctx.reply('⚠️ No linked employee record found for your account.');
+      await this.replyUnlinkedTelegram(ctx, tgId);
       return;
     }
 
@@ -517,6 +562,9 @@ export class TelegramBotService {
       ? `${Math.floor(record.workingMinutes / 60)}h ${record.workingMinutes % 60}m`
       : '0m';
 
+    const usualIn = emp.users?.[0]?.usualTimeIn || emp.workSchedules?.find((s) => s.isWorkday)?.scheduledInTime || '09:00';
+    const usualOut = emp.users?.[0]?.usualTimeOut || emp.workSchedules?.find((s) => s.isWorkday)?.scheduledOutTime || '18:00';
+
     await ctx.reply(
       `📊 *Today's Attendance Status — ${toISODateString(today)}*\n\n` +
       `👤 *${emp.name}* (\`${emp.employeeCode}\`)\n` +
@@ -525,59 +573,22 @@ export class TelegramBotService {
       `🔴 *Check Out:* ${formatT(record?.lastCheckOut)}\n` +
       `⏱ *Working Hours:* ${workingH}\n` +
       `⏰ *Late Minutes:* ${record?.lateMinutes || 0}m\n` +
-      `⚙️ *Scheduled Hours:* ${authRes.user.usualTimeIn || '09:00'} - ${authRes.user.usualTimeOut || '18:00'}`,
-      { parse_mode: 'Markdown' }
-    );
-  }
-
-  private async issueAndSendLoginCode(
-    ctx: Context,
-    tgId: string,
-    auth?: import('../auth/auth.service').AuthService
-  ): Promise<void> {
-    const authService = auth ?? new (await import('../auth/auth.service')).AuthService();
-    const issued = await authService.issueTelegramLoginCode(tgId);
-    const frontendUrl = this.getFrontendUrl();
-    const loginUrl = `${frontendUrl}/login?tgId=${encodeURIComponent(tgId)}&code=${issued.code}`;
-
-    if (this.isPublicButtonUrl(frontendUrl)) {
-      await ctx.reply(
-        `🔐 *Your Web Login Code*\n\n` +
-        `Your 6-digit verification code is:\n\n` +
-        `👉 *\`${issued.code}\`*\n\n` +
-        `🆔 *Telegram ID:* \`${tgId}\`\n` +
-        `⏰ Valid for 5 minutes.\n\n` +
-        `Tap the button below to log in automatically, OR enter the 6-digit code on the web login page:`,
-        {
-          parse_mode: 'Markdown',
-          ...Markup.inlineKeyboard([
-            [Markup.button.url('🚀 1-Tap Sign In to Dashboard', loginUrl)],
-          ]),
-        }
-      );
-      return;
-    }
-
-    await ctx.reply(
-      `🔐 *Your Web Login Code*\n\n` +
-      `Your 6-digit verification code is:\n\n` +
-      `👉 *\`${issued.code}\`*\n\n` +
-      `⏰ Valid for 5 minutes.\n` +
-      `Enter this code at ${frontendUrl}/login to log in.`,
+      `⚙️ *Scheduled Hours:* ${usualIn} - ${usualOut}`,
       { parse_mode: 'Markdown' }
     );
   }
 
   /**
-   * Handle login code request.
+   * Handle legacy /login, /code, /otp requests cleanly.
    */
   private async handleLoginCodeRequest(ctx: Context): Promise<void> {
-    const tgId = String(ctx.from?.id);
-    const name = [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' ');
-    const { AuthService } = await import('../auth/auth.service');
-    const auth = new AuthService();
-    await auth.findOrCreateUserForTelegram(tgId, { name, username: ctx.from?.username });
-    await this.issueAndSendLoginCode(ctx, tgId, auth);
+    const frontendUrl = this.getFrontendUrl();
+    await ctx.reply(
+      `🔐 *Web Portal Sign-In Updated*\n\n` +
+      `Telegram OTP login is disabled. Sign in on the web portal using your *Employee Code* and *Short Passkey* created by your Administrator.\n\n` +
+      `🌐 Portal: ${frontendUrl}/login`,
+      { parse_mode: 'Markdown' }
+    );
   }
 
   /**
@@ -615,16 +626,10 @@ export class TelegramBotService {
 
     const targetDate = toDateOnly(new Date(dateStr));
     const tgId = String(ctx.from?.id);
-    const { AuthService } = await import('../auth/auth.service');
-    const auth = new AuthService();
-    const authRes = await auth.findOrCreateUserForTelegram(tgId, {
-      name: [ctx.from?.first_name, ctx.from?.last_name].filter(Boolean).join(' '),
-      username: ctx.from?.username,
-    });
+    const emp = await this.resolveLinkedEmployee(tgId, ctx.from?.username);
 
-    const emp = authRes.user.employee;
     if (!emp) {
-      await ctx.reply('⚠️ No linked employee record found.');
+      await this.replyUnlinkedTelegram(ctx, tgId);
       return;
     }
 
@@ -889,7 +894,7 @@ export class TelegramBotService {
       // Default fallback in private chat
       await ctx.reply(
         `👋 *Hello! Welcome to AttendanceAI.*\n\n` +
-        `Use the buttons below to punch in/out, check your status, or generate a login code:`,
+        `Use the buttons below to punch in/out or check your status, or sign in on the web portal with your Employee Code & Passkey:`,
         { parse_mode: 'Markdown', ...this.getMainKeyboard() }
       );
       return;
@@ -910,16 +915,9 @@ export class TelegramBotService {
   ): Promise<void> {
     const chatIdStr = String(msg.chat.id);
     const tgId = String(msg.from?.id ?? 'unknown');
-    const name = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ');
-    const { AuthService } = await import('../auth/auth.service');
-    const auth = new AuthService();
-    const authRes = await auth.findOrCreateUserForTelegram(tgId, { name, username: msg.from?.username });
-
-    const employee = authRes.user.employee
-      ? await prisma.employee.findUnique({ where: { id: authRes.user.employee.id } })
-      : null;
+    const employee = await this.resolveLinkedEmployee(tgId, msg.from?.username);
     if (!employee) {
-      await ctx.reply('⚠️ Could not find or create an employee profile for your Telegram ID.');
+      await this.replyUnlinkedTelegram(ctx, tgId);
       return;
     }
 
@@ -979,10 +977,8 @@ export class TelegramBotService {
       return;
     }
 
-    // Find matching employee
-    const employee = await prisma.employee.findUnique({
-      where: { telegramId: telegramUserId },
-    });
+    // Find matching active employee created by Admin (by telegramId or @username)
+    const employee = await this.resolveLinkedEmployee(telegramUserId, msg.from?.username);
 
     // AI Parse
     logger.info(`Processing Telegram message ${msg.message_id} from user ${telegramUserId}`);

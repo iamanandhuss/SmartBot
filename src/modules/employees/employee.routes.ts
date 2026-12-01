@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import { body, query, param } from 'express-validator';
 import { EmployeeService } from './employee.service';
 import { authenticate, requireManager } from '../../middleware/auth.middleware';
+import { ForbiddenError } from '../../middleware/error.middleware';
 import { validate } from '../../middleware/validate.middleware';
 import { sendSuccess, sendCreated, sendNoContent, sendPaginated } from '../../utils/response.utils';
 
@@ -13,10 +14,11 @@ const scheduleBodyValidation = body('schedule')
   .isArray()
   .withMessage('Schedule must be an array');
 
-// GET /employees
+// GET /employees (Admin/Manager view of all classified employees)
 router.get(
   '/',
   authenticate,
+  requireManager,
   [
     query('page').optional().isInt({ min: 1 }),
     query('limit').optional().isInt({ min: 1, max: 100 }),
@@ -50,7 +52,11 @@ router.get(
   validate,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const employee = await employeeService.findById(String(req.params.id));
+      const id = String(req.params.id);
+      if (req.user?.role === 'VIEWER' && req.user.employeeId !== id) {
+        throw new ForbiddenError('You can only view your own profile');
+      }
+      const employee = await employeeService.findById(id);
       sendSuccess(res, employee);
     } catch (err) {
       next(err);
@@ -66,8 +72,14 @@ router.post(
   [
     body('name').trim().notEmpty(),
     body('employeeCode').trim().notEmpty(),
-    body('telegramId').optional().isString(),
-    body('email').optional().isEmail().normalizeEmail(),
+    body('passkey')
+      .optional({ values: 'falsy' })
+      .isString()
+      .trim()
+      .isLength({ min: 4, max: 32 })
+      .withMessage('Passkey must be 4-32 characters'),
+    body('telegramId').optional({ values: 'falsy' }).isString(),
+    body('email').optional({ values: 'falsy' }).isEmail().normalizeEmail(),
     scheduleBodyValidation,
   ],
   validate,
@@ -86,12 +98,45 @@ router.patch(
   '/:id',
   authenticate,
   requireManager,
-  [param('id').notEmpty(), scheduleBodyValidation],
+  [
+    param('id').notEmpty(),
+    body('passkey')
+      .optional({ values: 'falsy' })
+      .isString()
+      .trim()
+      .isLength({ min: 4, max: 32 })
+      .withMessage('Passkey must be 4-32 characters'),
+    body('email').optional({ values: 'falsy' }).isEmail().normalizeEmail(),
+    scheduleBodyValidation,
+  ],
   validate,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
       const employee = await employeeService.update(String(req.params.id), req.body);
       sendSuccess(res, employee);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// PATCH /employees/:id/passkey - Admin resets/assigns an employee's short passkey
+router.patch(
+  '/:id/passkey',
+  authenticate,
+  requireManager,
+  [
+    param('id').notEmpty(),
+    body('passkey')
+      .trim()
+      .isLength({ min: 4, max: 32 })
+      .withMessage('Passkey must be between 4 and 32 characters'),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const result = await employeeService.setPasskey(String(req.params.id), req.body.passkey);
+      sendSuccess(res, result);
     } catch (err) {
       next(err);
     }
