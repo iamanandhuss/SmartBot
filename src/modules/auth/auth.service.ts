@@ -56,6 +56,7 @@ export interface AuthResponse {
       telegramUsername?: string | null;
       department?: string | null;
       position?: string | null;
+      annualLeaveQuota?: number | null;
       workSchedules?: any[];
     } | null;
   };
@@ -104,6 +105,7 @@ export class AuthService {
           telegramUsername: true,
           department: true,
           position: true,
+          annualLeaveQuota: true,
           workSchedules: { orderBy: { weekday: 'asc' } },
         },
       });
@@ -292,6 +294,7 @@ export class AuthService {
             telegramUsername: true,
             department: true,
             position: true,
+            annualLeaveQuota: true,
             workSchedules: { orderBy: { weekday: 'asc' } },
           },
         },

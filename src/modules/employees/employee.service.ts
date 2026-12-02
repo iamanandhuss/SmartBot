@@ -18,6 +18,7 @@ export interface CreateEmployeeDto {
   phone?: string;
   department?: string;
   position?: string;
+  annualLeaveQuota?: number | null;
   schedule: Array<{
     weekday: Weekday;
     isWorkday: boolean;
@@ -102,6 +103,10 @@ export class EmployeeService {
     const cleanPhone = dto.phone?.trim() || undefined;
     const cleanDepartment = dto.department?.trim() || 'General';
     const cleanPosition = dto.position?.trim() || 'Staff';
+    const annualLeaveQuota =
+      dto.annualLeaveQuota !== undefined && dto.annualLeaveQuota !== null
+        ? Number(dto.annualLeaveQuota)
+        : null;
 
     const existing = await prisma.employee.findFirst({
       where: {
@@ -135,6 +140,7 @@ export class EmployeeService {
           phone: cleanPhone,
           department: cleanDepartment,
           position: cleanPosition,
+          annualLeaveQuota,
           workSchedules: dto.schedule
             ? {
                 create: dto.schedule.map((s) => ({
@@ -298,6 +304,12 @@ export class EmployeeService {
           ...(dto.phone !== undefined ? { phone: dto.phone.trim() || null } : {}),
           ...(dto.department !== undefined ? { department: dto.department.trim() || 'General' } : {}),
           ...(dto.position !== undefined ? { position: dto.position.trim() || 'Staff' } : {}),
+          ...(dto.annualLeaveQuota !== undefined
+            ? {
+                annualLeaveQuota:
+                  dto.annualLeaveQuota === null ? null : Number(dto.annualLeaveQuota),
+              }
+            : {}),
         },
         include: {
           workSchedules: { orderBy: { weekday: 'asc' } },

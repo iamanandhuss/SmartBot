@@ -80,6 +80,10 @@ router.post(
       .withMessage('Passkey must be 4-32 characters'),
     body('telegramId').optional({ values: 'falsy' }).isString(),
     body('email').optional({ values: 'falsy' }).isEmail().normalizeEmail(),
+    body('annualLeaveQuota')
+      .optional({ values: 'null' })
+      .isInt({ min: 0, max: 365 })
+      .withMessage('annualLeaveQuota must be between 0 and 365'),
     scheduleBodyValidation,
   ],
   validate,
@@ -107,6 +111,10 @@ router.patch(
       .isLength({ min: 4, max: 32 })
       .withMessage('Passkey must be 4-32 characters'),
     body('email').optional({ values: 'falsy' }).isEmail().normalizeEmail(),
+    body('annualLeaveQuota')
+      .optional({ values: 'null' })
+      .isInt({ min: 0, max: 365 })
+      .withMessage('annualLeaveQuota must be between 0 and 365'),
     scheduleBodyValidation,
   ],
   validate,

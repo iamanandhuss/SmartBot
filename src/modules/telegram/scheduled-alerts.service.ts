@@ -1,12 +1,26 @@
 import { prisma } from '../../config/database';
 import { logger } from '../../config/logger';
 import { Telegraf } from 'telegraf';
-import { toDateOnly, toISODateString, getWeekday, timeStringToMinutes } from '../../utils/date.utils';
-import { Weekday } from '../../types/prisma-shim';
+import {
+  toDateOnly,
+  toISODateString,
+  toBusinessWallClockDate,
+  getWeekday,
+  timeStringToMinutes,
+} from '../../utils/date.utils';
+import { ReviewStatus, Weekday } from '../../types/prisma-shim';
+import {
+  PreallocatedLeaveService,
+  formatPreallocatedLeaveDm,
+} from '../attendance/preallocated-leave.service';
+
+const PREALLOCATED_DM_START_MINUTES = 8 * 60; // 08:00 AM business wall clock (IST)
 
 export class ScheduledAlertsService {
   private sentLateAlerts = new Set<string>(); // key: `YYYY-MM-DD:employeeId`
   private sentOutAlerts = new Set<string>();  // key: `YYYY-MM-DD:employeeId`
+  private sentPreallocatedLeaveAlerts = new Set<string>(); // key: `YYYY-MM-DD:leaveId`
+  private preallocatedLeaveService = new PreallocatedLeaveService();
 
   constructor(private bot: Telegraf) {}
 
@@ -15,8 +29,92 @@ export class ScheduledAlertsService {
    */
   async runAlertChecks(): Promise<void> {
     const now = new Date();
+    await this.checkPreallocatedLeaveReminders(now);
     await this.checkLateReminders(now);
     await this.checkMissingCheckOutReminders(now);
+  }
+
+  /**
+   * DM users on their preallocated leave days (persisted with leaveDmSentAt so restarts don't duplicate).
+   */
+  async checkPreallocatedLeaveReminders(now: Date = new Date()): Promise<number> {
+    const today = toDateOnly(now);
+    const dateKey = toISODateString(today);
+    const wallNow = toBusinessWallClockDate(now);
+    const currentMinutes = wallNow.getUTCHours() * 60 + wallNow.getUTCMinutes();
+
+    if (currentMinutes < PREALLOCATED_DM_START_MINUTES) {
+      return 0;
+    }
+
+    let sentCount = 0;
+    try {
+      const leaves = await prisma.leavePermission.findMany({
+        where: {
+          date: today,
+          isPreallocated: true,
+          leaveDmSentAt: null,
+          status: { in: [ReviewStatus.APPROVED, ReviewStatus.AUTO_APPROVED] },
+          employee: { isActive: true, telegramId: { not: null } },
+        },
+        include: {
+          employee: {
+            select: {
+              id: true,
+              name: true,
+              employeeCode: true,
+              telegramId: true,
+            },
+          },
+        },
+      });
+
+      const year = today.getUTCFullYear();
+      for (const leave of leaves) {
+        if (!leave.employee.telegramId) continue;
+        const alertKey = `${dateKey}:${leave.id}`;
+        if (this.sentPreallocatedLeaveAlerts.has(alertKey)) continue;
+
+        try {
+          const balance = await this.preallocatedLeaveService.getEmployeeLeaveBalance(
+            leave.employeeId,
+            year,
+            now
+          );
+          const messageText = formatPreallocatedLeaveDm({
+            employeeName: leave.employee.name,
+            employeeCode: leave.employee.employeeCode,
+            dateStr: dateKey,
+            leaveType: String(leave.type),
+            description: leave.description,
+            balance,
+          });
+
+          await this.bot.telegram.sendMessage(leave.employee.telegramId, messageText, {
+            parse_mode: 'Markdown',
+          });
+
+          await prisma.leavePermission.update({
+            where: { id: leave.id },
+            data: { leaveDmSentAt: new Date() },
+          });
+
+          this.sentPreallocatedLeaveAlerts.add(alertKey);
+          sentCount++;
+          logger.info(
+            `Sent preallocated leave DM to ${leave.employee.name} (${leave.employee.telegramId}) for ${dateKey}`
+          );
+        } catch (err: any) {
+          this.sentPreallocatedLeaveAlerts.add(alertKey);
+          logger.warn(
+            `Could not send preallocated leave DM to ${leave.employee.name} (${leave.employee.telegramId}): ${err?.message || err}`
+          );
+        }
+      }
+    } catch (error) {
+      logger.error('Error in checkPreallocatedLeaveReminders:', error);
+    }
+    return sentCount;
   }
 
   /**
@@ -25,7 +123,8 @@ export class ScheduledAlertsService {
   async checkLateReminders(now: Date = new Date()): Promise<void> {
     const today = toDateOnly(now);
     const dateKey = toISODateString(today);
-    const currentMinutes = now.getHours() * 60 + now.getMinutes();
+    const wallNow = toBusinessWallClockDate(now);
+    const currentMinutes = wallNow.getUTCHours() * 60 + wallNow.getUTCMinutes();
     const weekday = getWeekday(today) as Weekday;
 
     try {
@@ -36,6 +135,14 @@ export class ScheduledAlertsService {
           workSchedules: { where: { weekday } },
           users: { select: { usualTimeIn: true, graceMinutes: true } },
           attendanceRecords: { where: { date: today } },
+          leavePermissions: {
+            where: {
+              date: today,
+              isFullDay: true,
+              status: { in: [ReviewStatus.APPROVED, ReviewStatus.AUTO_APPROVED] },
+            },
+            select: { id: true },
+          },
         },
       });
 
@@ -57,7 +164,10 @@ export class ScheduledAlertsService {
         if (currentMinutes >= targetMinutes) {
           const record = emp.attendanceRecords[0];
           const hasCheckIn = !!record?.firstCheckIn;
-          const isOnLeave = record?.status === 'LEAVE' || record?.status === 'HOLIDAY';
+          const isOnLeave =
+            record?.status === 'LEAVE' ||
+            record?.status === 'HOLIDAY' ||
+            emp.leavePermissions.length > 0;
 
           if (!hasCheckIn && !isOnLeave) {
             this.sentLateAlerts.add(alertKey);
@@ -87,7 +197,8 @@ export class ScheduledAlertsService {
   async checkMissingCheckOutReminders(now: Date = new Date()): Promise<void> {
     const today = toDateOnly(now);
     const dateKey = toISODateString(today);
-    const currentMinutes = now.getHours() * 60 + now.getMinutes();
+    const wallNow = toBusinessWallClockDate(now);
+    const currentMinutes = wallNow.getUTCHours() * 60 + wallNow.getUTCMinutes();
 
     // Only alert after 18:30 (6:30 PM)
     if (currentMinutes < 18 * 60 + 30) return;

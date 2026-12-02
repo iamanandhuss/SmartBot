@@ -6,6 +6,7 @@ import { validate } from '../../middleware/validate.middleware';
 import { sendSuccess, sendPaginated } from '../../utils/response.utils';
 import { NotFoundError } from '../../middleware/error.middleware';
 import { AttendanceCalculationService } from './attendance-calculation.service';
+import { PreallocatedLeaveService } from './preallocated-leave.service';
 import { toBusinessWallClockDate, toDateOnly, toISODateString, getDateRange } from '../../utils/date.utils';
 import { AttendanceEventType, LeaveType, RegularizationStatus, ReviewStatus } from '../../types/prisma-shim';
 import { getTelegramBotService } from '../telegram/telegram.service';
@@ -84,6 +85,7 @@ async function computePunctualityStats(employeeId: string) {
 
 const router = Router();
 const calculator = new AttendanceCalculationService();
+const preallocatedLeaveService = new PreallocatedLeaveService();
 
 // GET /attendance/daily?date=YYYY-MM-DD
 router.get(
@@ -751,6 +753,7 @@ router.get(
         punctuality,
         pendingRegularizationsCount,
         pendingLeavesCount,
+        upcomingPreallocatedLeaves,
       ] = await Promise.all([
         prisma.employee.findUnique({
           where: { id: targetEmpId },
@@ -762,6 +765,7 @@ router.get(
             telegramUsername: true,
             department: true,
             position: true,
+            annualLeaveQuota: true,
             workSchedules: { orderBy: { weekday: 'asc' } },
           },
         }),
@@ -790,6 +794,16 @@ router.get(
             status: ReviewStatus.PENDING,
           },
         }),
+        prisma.leavePermission.findMany({
+          where: {
+            employeeId: targetEmpId,
+            isPreallocated: true,
+            status: { in: [ReviewStatus.APPROVED, ReviewStatus.AUTO_APPROVED] },
+            date: { gte: today },
+          },
+          orderBy: { date: 'asc' },
+          take: 5,
+        }),
       ]);
 
       if (!employee) throw new NotFoundError('Employee', targetEmpId);
@@ -808,6 +822,7 @@ router.get(
         punctuality,
         pendingRegularizationsCount,
         pendingLeavesCount,
+        upcomingPreallocatedLeaves,
       });
     } catch (err) {
       next(err);
@@ -1037,6 +1052,166 @@ router.post(
       }
 
       sendSuccess(res, updated);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// ─── User Self-Service Preallocated Leaves ──────────────────────────────────
+// GET /attendance/preallocated-leaves?employeeId=&year=
+router.get(
+  '/preallocated-leaves',
+  authenticate,
+  [
+    query('employeeId').optional().isString(),
+    query('year').optional().isInt({ min: 2020, max: 2100 }),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const isViewer = req.user?.role === 'VIEWER';
+      let targetEmpId =
+        isViewer && req.user?.employeeId
+          ? req.user.employeeId
+          : ((req.query.employeeId as string) || req.user?.employeeId);
+
+      if (!targetEmpId && !isViewer) {
+        const firstEmp = await prisma.employee.findFirst({
+          where: { isActive: true },
+          orderBy: { name: 'asc' },
+          select: { id: true },
+        });
+        targetEmpId = firstEmp?.id;
+      }
+
+      if (!targetEmpId) {
+        throw new NotFoundError('Employee not specified or linked');
+      }
+
+      const year = req.query.year
+        ? Number(req.query.year)
+        : toBusinessWallClockDate(new Date()).getUTCFullYear();
+
+      const result = await preallocatedLeaveService.listForEmployee(targetEmpId, year);
+      sendSuccess(res, result);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// POST /attendance/preallocated-leaves
+router.post(
+  '/preallocated-leaves',
+  authenticate,
+  [
+    body('dates').optional().isArray({ min: 1, max: 31 }),
+    body('dates.*').optional().isISO8601(),
+    body('startDate').optional().isISO8601(),
+    body('endDate').optional().isISO8601(),
+    body('type')
+      .optional()
+      .isIn([
+        'ANNUAL_LEAVE',
+        'SICK_LEAVE',
+        'EMERGENCY_LEAVE',
+        'UNPAID_LEAVE',
+        'COMPENSATORY_LEAVE',
+        'MATERNITY_LEAVE',
+        'PATERNITY_LEAVE',
+        'OTHER',
+      ])
+      .withMessage('Valid LeaveType is required'),
+    body('description').optional().isString().trim(),
+    body('skipNonWorkdays').optional().isBoolean(),
+    body('employeeId').optional().isString(),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const isViewer = req.user?.role === 'VIEWER';
+      const employeeId =
+        isViewer && req.user?.employeeId
+          ? req.user.employeeId
+          : (req.body.employeeId || req.user?.employeeId);
+
+      if (!employeeId) {
+        throw new NotFoundError('Employee not linked');
+      }
+
+      const result = await preallocatedLeaveService.createPreallocatedLeaves({
+        employeeId,
+        dates: req.body.dates,
+        startDate: req.body.startDate,
+        endDate: req.body.endDate,
+        type: (req.body.type as LeaveType) || LeaveType.ANNUAL_LEAVE,
+        description: req.body.description,
+        skipNonWorkdays: req.body.skipNonWorkdays,
+        actorLabel: isViewer ? 'SELF_PREALLOCATED' : (req.user?.email || 'ADMIN_PREALLOCATED'),
+        isManager: !isViewer,
+      });
+
+      if (result.includesToday) {
+        getTelegramBotService()
+          .getAlertsService()
+          .checkPreallocatedLeaveReminders(new Date())
+          .catch(() => {});
+      }
+
+      sendSuccess(res, result, 201);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// DELETE /attendance/preallocated-leaves/:id
+router.delete(
+  '/preallocated-leaves/:id',
+  authenticate,
+  [param('id').notEmpty()],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const isManager = req.user?.role === 'ADMIN' || req.user?.role === 'MANAGER';
+      const removed = await preallocatedLeaveService.deletePreallocatedLeave({
+        id: String(req.params.id),
+        requesterEmployeeId: req.user?.employeeId ?? undefined,
+        isManager,
+      });
+      sendSuccess(res, { deletedId: removed.id, date: toISODateString(removed.date) });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// ─── Admin Active Strength Calendar ─────────────────────────────────────────
+// GET /attendance/strength-calendar?year=&month=&department=
+router.get(
+  '/strength-calendar',
+  authenticate,
+  requireManager,
+  [
+    query('year').optional().isInt({ min: 2020, max: 2100 }),
+    query('month').optional().isInt({ min: 1, max: 12 }),
+    query('department').optional().isString().trim(),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const wallNow = toBusinessWallClockDate(new Date());
+      const year = req.query.year ? Number(req.query.year) : wallNow.getUTCFullYear();
+      const month = req.query.month ? Number(req.query.month) : wallNow.getUTCMonth() + 1;
+      const department = (req.query.department as string | undefined) || undefined;
+
+      const calendar = await preallocatedLeaveService.getMonthlyStrengthCalendar({
+        year,
+        month,
+        department,
+      });
+      sendSuccess(res, calendar);
     } catch (err) {
       next(err);
     }

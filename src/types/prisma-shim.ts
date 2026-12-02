@@ -85,6 +85,7 @@ export interface Employee {
   phone: string | null;
   department: string | null;
   position: string | null;
+  annualLeaveQuota?: number | null;
   isActive: boolean;
   joinedAt: Date;
   createdAt: Date;
