@@ -19,83 +19,35 @@ export interface AiParseResult {
 // Handles common attendance message patterns LOCALLY before calling AI.
 // This ensures messages are processed even if Gemini API is down.
 
+function formatTimeMatch(
+  hourRaw: string,
+  minuteRaw: string | undefined,
+  meridiemRaw: string | undefined
+): string | null {
+  let hours = parseInt(hourRaw, 10);
+  const minutes = minuteRaw !== undefined ? parseInt(minuteRaw, 10) : 0;
+
+  if (Number.isNaN(hours) || Number.isNaN(minutes) || minutes < 0 || minutes > 59) {
+    return null;
+  }
+
+  const meridiem = meridiemRaw?.toLowerCase();
+  if (meridiem) {
+    if (hours < 1 || hours > 12) return null;
+    if (meridiem === 'pm' && hours < 12) hours += 12;
+    if (meridiem === 'am' && hours === 12) hours = 0;
+  } else if (hours < 0 || hours > 23) {
+    return null;
+  }
+
+  return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
+}
+
 export function ruleBasedParse(text: string): AiParseResult | null {
-  const lower = text.toLowerCase().trim();
-
-  // ── CHECK_IN patterns ───────────────────────────────────────────────────
-  // "In 8.36(-6)", "Time in 9.45(-15)", "time in 8 00", "in 09:30", "login 8.30"
-  const checkInPatterns = [
-    /^(?:time\s+)?in\s+(\d{1,2})[.\s:h](\d{2})(?:\s*\(([+-]?\d+)\))?/i,
-    /^login\s+(\d{1,2})[.\s:h](\d{2})(?:\s*\(([+-]?\d+)\))?/i,
-    /^start\s+(\d{1,2})[.\s:h](\d{2})(?:\s*\(([+-]?\d+)\))?/i,
-    /^(?:good\s+)?morning\s+(\d{1,2})[.\s:h](\d{2})(?:\s*\(([+-]?\d+)\))?/i,
-  ];
-
-  for (const pattern of checkInPatterns) {
-    const match = lower.match(pattern);
-    if (match) {
-      if (Number(match[1]) > 23 || Number(match[2]) > 59) return null;
-      const h = match[1].padStart(2, '0');
-      const m = match[2];
-      const offset = match[3] ? parseInt(match[3], 10) : 0;
-      return {
-        isAttendanceMessage: true,
-        eventType: AttendanceEventType.CHECK_IN,
-        timeText: `${h}:${m}`,
-        offsetMinutes: offset || undefined,
-        confidence: 0.95,
-        reasoning: `Rule-based: matched check-in pattern "${match[0]}"`,
-        rawMessage: text,
-      };
-    }
-  }
-
-  // ── CHECK_OUT patterns ──────────────────────────────────────────────────
-  // "out 9.00", "time out 18:30", "logout 17.00", "done 6.30"
-  const checkOutPatterns = [
-    /^(?:time\s+)?out\s+(\d{1,2})[.\s:h](\d{2})(?:\s*\(([+-]?\d+)\))?/i,
-    /^logout\s+(\d{1,2})[.\s:h](\d{2})(?:\s*\(([+-]?\d+)\))?/i,
-    /^done\s+(\d{1,2})[.\s:h](\d{2})(?:\s*\(([+-]?\d+)\))?/i,
-  ];
-
-  for (const pattern of checkOutPatterns) {
-    const match = lower.match(pattern);
-    if (match) {
-      if (Number(match[1]) > 23 || Number(match[2]) > 59) return null;
-      const h = match[1].padStart(2, '0');
-      const m = match[2];
-      const offset = match[3] ? parseInt(match[3], 10) : 0;
-      return {
-        isAttendanceMessage: true,
-        eventType: AttendanceEventType.CHECK_OUT,
-        timeText: `${h}:${m}`,
-        offsetMinutes: offset || undefined,
-        confidence: 0.95,
-        reasoning: `Rule-based: matched check-out pattern "${match[0]}"`,
-        rawMessage: text,
-      };
-    }
-  }
-
-  // ── Bare "in" / "out" without time ──────────────────────────────────────
-  if (/^(time\s+)?in$/i.test(lower)) {
-    return {
-      isAttendanceMessage: true,
-      eventType: AttendanceEventType.CHECK_IN,
-      confidence: 0.85,
-      reasoning: 'Rule-based: bare "in" keyword',
-      rawMessage: text,
-    };
-  }
-  if (/^(time\s+)?out$/i.test(lower)) {
-    return {
-      isAttendanceMessage: true,
-      eventType: AttendanceEventType.CHECK_OUT,
-      confidence: 0.85,
-      reasoning: 'Rule-based: bare "out" keyword',
-      rawMessage: text,
-    };
-  }
+  // Strip optional leading bot @mention cleanly
+  const cleaned = text.replace(/^\s*@\w+\s+/i, '').trim();
+  const lower = cleaned.toLowerCase();
+  if (!lower) return null;
 
   // ── LEAVE patterns ─────────────────────────────────────────────────────
   // "today off", "today leave", "off today", "today off as per scrum meeting"
@@ -104,7 +56,7 @@ export function ruleBasedParse(text: string): AiParseResult | null {
       isAttendanceMessage: true,
       eventType: AttendanceEventType.LEAVE,
       leaveType: LeaveType.OTHER,
-      confidence: 0.90,
+      confidence: 0.9,
       reasoning: 'Rule-based: matched leave/off pattern',
       rawMessage: text,
     };
@@ -120,15 +72,17 @@ export function ruleBasedParse(text: string): AiParseResult | null {
       isAttendanceMessage: true,
       eventType: AttendanceEventType.LEAVE,
       leaveType,
-      confidence: 0.90,
+      confidence: 0.9,
       reasoning: 'Rule-based: matched leave keyword',
       rawMessage: text,
     };
   }
 
   // ── PERMISSION patterns ────────────────────────────────────────────────
-  // "permission", "early out", "need to leave early", "permission early time out"
-  if (/(?:permission|early\s+out|early\s+leave|need\s+(?:to\s+)?leave\s+early|leaving\s+early)/i.test(lower)) {
+  // Keep explicit permission / leave-early requests separate from actual clock-out punches
+  if (
+    /(?:permission|early\s+leave|need\s+(?:to\s+)?leave\s+early|leaving\s+early)/i.test(lower)
+  ) {
     return {
       isAttendanceMessage: true,
       eventType: AttendanceEventType.PERMISSION_EARLY_OUT,
@@ -147,6 +101,85 @@ export function ruleBasedParse(text: string): AiParseResult | null {
       permissionNote: text,
       confidence: 0.85,
       reasoning: 'Rule-based: matched late-in pattern',
+      rawMessage: text,
+    };
+  }
+
+  // ── CHECK_IN patterns (with explicit time) ─────────────────────────────
+  // Handles: "In 8.36(-6)", "Time in 9.45(-15)", "clock in 9:30 am", "check-in 8.45 early", "9:30 in"
+  const timeSpec = String.raw`(\d{1,2})(?:[.:h\s](\d{2}))?\s*(am|pm)?(?:\s*\(([+-]?\d+)\))?`;
+  const checkInAction = String.raw`(?:time[\s-]*in|clock(?:ed)?[\s-]*in|check(?:ed)?[\s-]*in|punch(?:ed)?[\s-]*in|log(?:ged)?[\s-]*in|login|start(?:ed)?|(?:good\s+)?morning|in)`;
+  const checkOutAction = String.raw`(?:time[\s-]*out|clock(?:ed)?[\s-]*out|check(?:ed)?[\s-]*out|punch(?:ed)?[\s-]*out|log(?:ged)?[\s-]*out|sign(?:ed)?[\s-]*out|logout|out|done)`;
+  const trailingQualifiers = String.raw`(?:\s+(?:early|late|on\s*time|now|today|for\s+today|for\s+the\s+day|ist))*`;
+
+  const checkInTimedRegexes = [
+    new RegExp(String.raw`^(?:early\s+)?${checkInAction}\s*[:@\-]?\s*${timeSpec}${trailingQualifiers}$`, 'i'),
+    new RegExp(String.raw`^${timeSpec}\s+${checkInAction}${trailingQualifiers}$`, 'i'),
+  ];
+
+  for (const regex of checkInTimedRegexes) {
+    const match = lower.match(regex);
+    if (match) {
+      // Bare single-digit without colon/am/pm is accepted (e.g. "in 9", "clock in 8")
+      const formatted = formatTimeMatch(match[1], match[2], match[3]);
+      if (!formatted) return null;
+      const offset = match[4] ? parseInt(match[4], 10) : 0;
+      return {
+        isAttendanceMessage: true,
+        eventType: AttendanceEventType.CHECK_IN,
+        timeText: formatted,
+        offsetMinutes: offset || undefined,
+        confidence: 0.95,
+        reasoning: `Rule-based: matched check-in pattern "${match[0]}"`,
+        rawMessage: text,
+      };
+    }
+  }
+
+  // ── CHECK_OUT patterns (with explicit time) ────────────────────────────
+  // Handles: "out 9.00", "time out 18:30", "clock out 5.30 pm early", "early out 17:00"
+  const checkOutTimedRegexes = [
+    new RegExp(String.raw`^(?:early\s+)?${checkOutAction}\s*[:@\-]?\s*${timeSpec}${trailingQualifiers}$`, 'i'),
+    new RegExp(String.raw`^${timeSpec}\s+${checkOutAction}${trailingQualifiers}$`, 'i'),
+  ];
+
+  for (const regex of checkOutTimedRegexes) {
+    const match = lower.match(regex);
+    if (match) {
+      const formatted = formatTimeMatch(match[1], match[2], match[3]);
+      if (!formatted) return null;
+      const offset = match[4] ? parseInt(match[4], 10) : 0;
+      return {
+        isAttendanceMessage: true,
+        eventType: AttendanceEventType.CHECK_OUT,
+        timeText: formatted,
+        offsetMinutes: offset || undefined,
+        confidence: 0.95,
+        reasoning: `Rule-based: matched check-out pattern "${match[0]}"`,
+        rawMessage: text,
+      };
+    }
+  }
+
+  // ── Bare / early CHECK_IN & CHECK_OUT without explicit clock time ──────
+  const bareCheckInAction = String.raw`(?:time[\s-]*in|clock(?:ed)?[\s-]*in|check(?:ed)?[\s-]*in|punch(?:ed)?[\s-]*in|log(?:ged)?[\s-]*in|login|in)`;
+  if (new RegExp(String.raw`^(?:early\s+)?${bareCheckInAction}${trailingQualifiers}$`, 'i').test(lower)) {
+    return {
+      isAttendanceMessage: true,
+      eventType: AttendanceEventType.CHECK_IN,
+      confidence: 0.9,
+      reasoning: 'Rule-based: check-in / clock-in keyword',
+      rawMessage: text,
+    };
+  }
+
+  const bareCheckOutAction = String.raw`(?:time[\s-]*out|clock(?:ed)?[\s-]*out|check(?:ed)?[\s-]*out|punch(?:ed)?[\s-]*out|log(?:ged)?[\s-]*out|sign(?:ed)?[\s-]*out|logout|out|done)`;
+  if (new RegExp(String.raw`^(?:early\s+)?${bareCheckOutAction}${trailingQualifiers}$`, 'i').test(lower)) {
+    return {
+      isAttendanceMessage: true,
+      eventType: AttendanceEventType.CHECK_OUT,
+      confidence: 0.9,
+      reasoning: 'Rule-based: check-out / clock-out keyword',
       rawMessage: text,
     };
   }
@@ -212,15 +245,38 @@ Return ONLY valid JSON, no markdown, no explanation outside the JSON:
 }`;
 
 export class AiParserService {
+  private genAI: GoogleGenerativeAI | null = null;
   private model: GenerativeModel | null = null;
 
   constructor() {
     try {
-      const genAI = new GoogleGenerativeAI(config.gemini.apiKey);
-      this.model = genAI.getGenerativeModel({ model: config.gemini.model });
+      this.genAI = new GoogleGenerativeAI(config.gemini.apiKey);
+      this.model = this.genAI.getGenerativeModel({ model: config.gemini.model });
     } catch (error) {
       logger.warn('Gemini AI model could not be initialized. Rule-based parser will be used as fallback.', error);
     }
+  }
+
+  private async generateWithFallback(prompt: string): Promise<string> {
+    const modelsToTry = Array.from(
+      new Set([config.gemini.model, 'gemini-2.5-flash', 'gemini-2.0-flash'].filter(Boolean))
+    );
+
+    let lastError: unknown;
+    for (const modelName of modelsToTry) {
+      try {
+        const model =
+          modelName === config.gemini.model && this.model
+            ? this.model
+            : this.genAI!.getGenerativeModel({ model: modelName });
+        const result = await model.generateContent([{ text: SYSTEM_PROMPT }, { text: prompt }]);
+        return result.response.text().trim();
+      } catch (err) {
+        lastError = err;
+        logger.warn(`Gemini model "${modelName}" failed (${(err as any)?.message || err}); trying fallback if available.`);
+      }
+    }
+    throw lastError;
   }
 
   async parseMessage(messageText: string): Promise<AiParseResult> {
@@ -232,7 +288,7 @@ export class AiParserService {
     }
 
     // ── Step 2: Fall back to Gemini AI ────────────────────────────────────
-    if (!this.model) {
+    if (!this.model || !this.genAI) {
       logger.debug('No AI model available and no local attendance rule matched');
       return this.uncertainAttendanceResult(messageText, 'No AI model available and no rule matched');
     }
@@ -241,12 +297,7 @@ export class AiParserService {
     logger.debug('Sending an unclassified message to the AI attendance parser');
 
     try {
-      const result = await this.model.generateContent([
-        { text: SYSTEM_PROMPT },
-        { text: prompt },
-      ]);
-
-      const rawText = result.response.text().trim();
+      const rawText = await this.generateWithFallback(prompt);
 
       // Strip markdown code fences if present
       const jsonText = rawText

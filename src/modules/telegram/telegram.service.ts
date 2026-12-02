@@ -28,7 +28,7 @@ export class TelegramBotService {
   }
 
   private isAllowedGroup(chatId: number | string): boolean {
-    if (config.telegram.allowedGroupIds.length === 0) return config.isDev;
+    if (config.telegram.allowedGroupIds.length === 0) return true;
     return config.telegram.allowedGroupIds.includes(String(chatId));
   }
 
@@ -48,24 +48,47 @@ export class TelegramBotService {
     ]).resize();
   }
 
+  private async bindTelegramToEmployee(employeeId: string, cleanId: string, cleanUsername?: string) {
+    if (!cleanId || cleanId === 'unknown') return;
+    await prisma.$transaction(async (tx) => {
+      await tx.employee.update({
+        where: { id: employeeId },
+        data: {
+          telegramId: cleanId,
+          ...(cleanUsername ? { telegramUsername: cleanUsername } : {}),
+        },
+      });
+      await tx.user.updateMany({
+        where: { employeeId },
+        data: { telegramId: cleanId },
+      });
+    }).catch(() => {});
+  }
+
   /**
-   * Look up an active admin-created employee linked by Telegram ID or @username.
-   * Never auto-creates new accounts from Telegram interactions.
+   * Look up an active admin-created employee linked by Telegram ID, @username,
+   * optional leading Employee Code, or unique exact full name (never creates accounts).
    */
-  private async resolveLinkedEmployee(tgId?: string | number, username?: string) {
+  private async resolveLinkedEmployee(
+    tgId?: string | number,
+    username?: string,
+    fullName?: string,
+    codeHint?: string
+  ) {
     const cleanId = tgId ? String(tgId).trim() : '';
     const cleanUsername = username?.trim().replace(/^@/, '') || '';
+    const employeeInclude = {
+      workSchedules: true,
+      users: {
+        select: { usualTimeIn: true, usualTimeOut: true },
+        take: 1,
+      },
+    };
 
     if (cleanId && cleanId !== 'unknown') {
       const byId = await prisma.employee.findUnique({
         where: { telegramId: cleanId },
-        include: {
-          workSchedules: true,
-          users: {
-            select: { usualTimeIn: true, usualTimeOut: true },
-            take: 1,
-          },
-        },
+        include: employeeInclude,
       });
       if (byId && byId.isActive) {
         if (cleanUsername && byId.telegramUsername !== cleanUsername) {
@@ -84,29 +107,51 @@ export class TelegramBotService {
           telegramUsername: { equals: cleanUsername, mode: 'insensitive' },
           isActive: true,
         },
-        include: {
-          workSchedules: true,
-          users: {
-            select: { usualTimeIn: true, usualTimeOut: true },
-            take: 1,
-          },
-        },
+        include: employeeInclude,
       });
 
-      if (byUsername) {
-        if (cleanId && cleanId !== 'unknown' && !byUsername.telegramId) {
-          await prisma.$transaction(async (tx) => {
-            await tx.employee.update({
-              where: { id: byUsername.id },
-              data: { telegramId: cleanId },
-            });
-            await tx.user.updateMany({
-              where: { employeeId: byUsername.id },
-              data: { telegramId: cleanId },
-            });
-          }).catch(() => {});
+      if (byUsername && (!byUsername.telegramId || byUsername.telegramId === cleanId)) {
+        if (!byUsername.telegramId && cleanId && cleanId !== 'unknown') {
+          await this.bindTelegramToEmployee(byUsername.id, cleanId, cleanUsername);
         }
         return byUsername;
+      }
+    }
+
+    if (codeHint) {
+      const byCode = await prisma.employee.findFirst({
+        where: {
+          employeeCode: { equals: codeHint, mode: 'insensitive' },
+          isActive: true,
+        },
+        include: employeeInclude,
+      });
+
+      if (byCode && (!byCode.telegramId || byCode.telegramId === cleanId)) {
+        if (!byCode.telegramId && cleanId && cleanId !== 'unknown') {
+          await this.bindTelegramToEmployee(byCode.id, cleanId, cleanUsername);
+        }
+        return byCode;
+      }
+    }
+
+    if (fullName && fullName.trim()) {
+      const unlinkedByName = await prisma.employee.findMany({
+        where: {
+          isActive: true,
+          telegramId: null,
+          name: { equals: fullName.trim(), mode: 'insensitive' },
+        },
+        include: employeeInclude,
+        take: 2,
+      });
+
+      if (unlinkedByName.length === 1) {
+        const matched = unlinkedByName[0];
+        if (cleanId && cleanId !== 'unknown') {
+          await this.bindTelegramToEmployee(matched.id, cleanId, cleanUsername);
+        }
+        return matched;
       }
     }
 
@@ -902,10 +947,12 @@ export class TelegramBotService {
 
     // Group chat
     if (!this.isAllowedGroup(ctx.chat.id)) {
-      logger.debug(`Message from disallowed group ${ctx.chat.id}, skipping`);
+      logger.warn(
+        `Message from disallowed group ${ctx.chat.id}, skipping (allowed: ${config.telegram.allowedGroupIds.join(',')})`
+      );
       return;
     }
-    await this.processMessage(msg, ctx.chat.id);
+    await this.processMessage(msg, ctx.chat.id, ctx);
   }
 
   private async handlePrivateAttendanceText(
@@ -961,11 +1008,13 @@ export class TelegramBotService {
 
   private async processMessage(
     msg: Message.TextMessage,
-    chatId: number
+    chatId: number,
+    ctx?: Context
   ): Promise<void> {
     const chatIdStr = String(chatId);
     const telegramUserId = String(msg.from?.id ?? 'unknown');
     const messageDate = new Date(msg.date * 1000);
+    const fullName = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ').trim();
 
     // Deduplication check
     const existing = await prisma.telegramMessage.findUnique({
@@ -977,12 +1026,42 @@ export class TelegramBotService {
       return;
     }
 
-    // Find matching active employee created by Admin (by telegramId or @username)
-    const employee = await this.resolveLinkedEmployee(telegramUserId, msg.from?.username);
+    // Check whether the user prefixed their Employee Code (e.g. "EMP001 clock in 9:00")
+    const NON_CODE_KEYWORDS = new Set([
+      'in', 'out', 'time', 'clock', 'clocked', 'check', 'checked',
+      'punch', 'punched', 'login', 'logout', 'start', 'started', 'done',
+      'today', 'early', 'late', 'permission', 'need', 'leaving', 'on',
+      'taking', 'sick', 'emergency', 'annual', 'good', 'morning', 'off',
+    ]);
+    const trimmedText = msg.text.trim();
+    const firstSpaceIdx = trimmedText.search(/\s+/);
+    const firstToken = firstSpaceIdx > 0 ? trimmedText.slice(0, firstSpaceIdx) : '';
+    const restText = firstSpaceIdx > 0 ? trimmedText.slice(firstSpaceIdx).trim() : '';
+    const candidateCode =
+      firstToken &&
+      restText &&
+      !firstToken.startsWith('@') &&
+      !NON_CODE_KEYWORDS.has(firstToken.toLowerCase()) &&
+      /^[a-z0-9_-]{2,20}$/i.test(firstToken)
+        ? firstToken
+        : undefined;
+
+    // Find matching active employee created by Admin
+    const employee = await this.resolveLinkedEmployee(
+      telegramUserId,
+      msg.from?.username,
+      fullName,
+      candidateCode
+    );
+
+    const textForParser =
+      candidateCode && employee?.employeeCode.toLowerCase() === candidateCode.toLowerCase()
+        ? restText
+        : trimmedText;
 
     // AI Parse
-    logger.info(`Processing Telegram message ${msg.message_id} from user ${telegramUserId}`);
-    const aiResult = await this.aiParser.parseMessage(msg.text);
+    logger.info(`Processing group ${chatIdStr} message ${msg.message_id} from user ${telegramUserId}: "${trimmedText}"`);
+    const aiResult = await this.aiParser.parseMessage(textForParser);
 
     let parseStatus: ParseStatus = ParseStatus.IGNORED;
     if (aiResult.isAttendanceMessage) {
@@ -1034,6 +1113,16 @@ export class TelegramBotService {
           failReason: !employee ? `No employee is linked to Telegram user ${telegramUserId}` : undefined,
         },
       });
+
+      if (!employee && ctx) {
+        await ctx
+          .reply(
+            `📝 Saved for Admin review — Telegram ID \`${telegramUserId}\` is not linked to an employee yet.\n` +
+            `Ask your Admin to add your Telegram ID or start your message with your Employee Code (e.g. \`EMP001 clock in 9:00\`).`,
+            { parse_mode: 'Markdown', reply_parameters: { message_id: msg.message_id } }
+          )
+          .catch(() => {});
+      }
       return;
     }
 
@@ -1046,6 +1135,23 @@ export class TelegramBotService {
         aiResult,
         messageDate,
       });
+
+      if (ctx) {
+        const displayTime =
+          aiResult.timeText || this.formatWallClockTime(toBusinessWallClockDate(messageDate));
+        const label =
+          aiResult.eventType === AttendanceEventType.CHECK_IN
+            ? 'Clock In'
+            : aiResult.eventType === AttendanceEventType.CHECK_OUT
+              ? 'Clock Out'
+              : aiResult.eventType.replace(/_/g, ' ');
+        await ctx
+          .reply(
+            `✅ *${employee.name}* (\`${employee.employeeCode}\`): *${label}* recorded (${displayTime})`,
+            { parse_mode: 'Markdown', reply_parameters: { message_id: msg.message_id } }
+          )
+          .catch(() => {});
+      }
     } catch (error) {
       logger.error(`Failed to ingest attendance event for message ${telegramMessage.id}:`, error);
       await prisma.telegramMessage.update({
