@@ -158,8 +158,39 @@ export class TelegramBotService {
     return null;
   }
 
+  private async sendDirectMessage(
+    telegramUserId: string | number | undefined,
+    text: string,
+    extra?: Parameters<Telegraf['telegram']['sendMessage']>[2]
+  ): Promise<void> {
+    if (!telegramUserId || telegramUserId === 'unknown') return;
+    await this.bot.telegram.sendMessage(String(telegramUserId), text, extra).catch((err) => {
+      logger.debug(`Could not send private DM to user ${telegramUserId}: ${err?.message || err}`);
+    });
+  }
+
+  /**
+   * Bot is strictly forbidden from sending messages inside groups.
+   * Replies in-place only for private chats; otherwise DMs the triggering user directly.
+   */
+  private async replyPrivately(
+    ctx: Context,
+    text: string,
+    extra?: Parameters<Telegraf['telegram']['sendMessage']>[2]
+  ): Promise<void> {
+    if (ctx.chat?.type === 'private') {
+      await ctx.reply(text, extra).catch((err) => {
+        logger.debug(`Could not reply in private chat: ${err?.message || err}`);
+      });
+      return;
+    }
+
+    await this.sendDirectMessage(ctx.from?.id, text, extra);
+  }
+
   private async replyUnlinkedTelegram(ctx: Context, tgId: string): Promise<void> {
-    await ctx.reply(
+    await this.replyPrivately(
+      ctx,
       `ℹ️ *Telegram Account Not Linked*\n\n` +
       `🆔 *Your Telegram ID:* \`${tgId}\`\n` +
       `Web portal sign-in uses your *Employee Code & Passkey* created by your Administrator.\n\n` +
@@ -202,7 +233,8 @@ export class TelegramBotService {
   private async replyDashboardLink(ctx: Context): Promise<void> {
     const url = this.getFrontendUrl();
     if (this.isPublicButtonUrl(url)) {
-      await ctx.reply(
+      await this.replyPrivately(
+        ctx,
         `🌐 *Attendance Web Dashboard*\n\n` +
         `Click below to open your attendance history, schedules, and analytics:`,
         {
@@ -215,7 +247,8 @@ export class TelegramBotService {
       return;
     }
 
-    await ctx.reply(
+    await this.replyPrivately(
+      ctx,
       `🌐 *Attendance Web Dashboard (Local Mode)*\n\n` +
       `Open this link in your browser on this computer:\n` +
       `👉 ${url}\n\n` +
@@ -263,7 +296,8 @@ export class TelegramBotService {
       }
 
       const groupLabel = emp.department ? ` • ${emp.department}` : '';
-      await ctx.reply(
+      await this.replyPrivately(
+        ctx,
         `👋 *Welcome to AttendanceAI!*\n\n` +
         `👤 *Employee:* *${emp.name}* (\`${emp.employeeCode}\`${groupLabel})\n` +
         `🆔 *Telegram ID:* \`${tgId}\`\n\n` +
@@ -272,7 +306,7 @@ export class TelegramBotService {
         { parse_mode: 'Markdown', ...this.getMainKeyboard() }
       );
 
-      await ctx.reply(`⚡ *Quick Punch Actions:*`, {
+      await this.replyPrivately(ctx, `⚡ *Quick Punch Actions:*`, {
         parse_mode: 'Markdown',
         ...this.getPunchInlineKeyboard(),
       });
@@ -280,7 +314,7 @@ export class TelegramBotService {
 
     // ── Command: /punch, /menu ─────────────────────────────────────────────
     this.bot.command(['punch', 'menu'], async (ctx) => {
-      await ctx.reply(`⏱ *Attendance Quick Menu:*`, {
+      await this.replyPrivately(ctx, `⏱ *Attendance Quick Menu:*`, {
         parse_mode: 'Markdown',
         ...this.getPunchInlineKeyboard(),
       });
@@ -296,7 +330,8 @@ export class TelegramBotService {
       if (!ctx.chat) return;
       const chatIdStr = String(ctx.chat.id);
       const allowed = ctx.chat.type === 'private' ? true : this.isAllowedGroup(chatIdStr);
-      await ctx.reply(
+      await this.replyPrivately(
+        ctx,
         `🆔 *Chat ID:* \`${chatIdStr}\`\n` +
         `💬 *Chat Type:* \`${ctx.chat.type}\`\n` +
         `📋 *Group Attendance Allowed:* ${
@@ -320,7 +355,8 @@ export class TelegramBotService {
       const usualIn = emp.users?.[0]?.usualTimeIn || emp.workSchedules?.find((s) => s.isWorkday)?.scheduledInTime || '09:00';
       const usualOut = emp.users?.[0]?.usualTimeOut || emp.workSchedules?.find((s) => s.isWorkday)?.scheduledOutTime || '18:00';
 
-      await ctx.reply(
+      await this.replyPrivately(
+        ctx,
         `🆔 *Your Telegram ID:* \`${tgId}\`\n` +
         `👤 *Username:* ${ctx.from?.username ? '@' + ctx.from.username : 'None'}\n` +
         `📋 *Account:* ✅ *${emp.name}* (\`${emp.employeeCode}\`)\n` +
@@ -343,7 +379,7 @@ export class TelegramBotService {
     // ── Command: /digest, /summary (Admin only or Company Summary) ──────────
     this.bot.command(['digest', 'summary'], async (ctx) => {
       const text = await this.alertsService.getDailyDigest(new Date());
-      await ctx.reply(text, { parse_mode: 'Markdown' });
+      await this.replyPrivately(ctx, text, { parse_mode: 'Markdown' });
     });
 
     // ── Command: /regularize ───────────────────────────────────────────────
@@ -380,7 +416,8 @@ export class TelegramBotService {
     this.bot.action('action_prompt_regularize', async (ctx) => {
       await ctx.answerCbQuery();
       const today = toISODateString(toDateOnly(new Date()));
-      await ctx.reply(
+      await this.replyPrivately(
+        ctx,
         `📝 *How to Request Regularization*\n\n` +
         `Send a command in the following format:\n` +
         `\`/regularize ${today} 09:00 18:00 Forgot punch due to power cut\`\n\n` +
@@ -413,7 +450,8 @@ export class TelegramBotService {
       if (!contact?.phone_number || !tgId) return;
 
       if (!contact.user_id || String(contact.user_id) !== tgId) {
-        await ctx.reply(
+        await this.replyPrivately(
+          ctx,
           `⚠️ Please share your own Telegram contact card.`,
           { parse_mode: 'Markdown' }
         );
@@ -431,7 +469,8 @@ export class TelegramBotService {
         data: { phone: contact.phone_number },
       });
 
-      await ctx.reply(
+      await this.replyPrivately(
+        ctx,
         `✅ *Phone Number Updated!*\n\n` +
         `📱 *Phone:* \`${contact.phone_number}\`\n` +
         `👤 *Employee:* *${emp.name}* (\`${emp.employeeCode}\`)`,
@@ -468,7 +507,8 @@ export class TelegramBotService {
 
       await this.calculator.calculateDailyRecord(emp.id, eventDate);
 
-      await ctx.reply(
+      await this.replyPrivately(
+        ctx,
         `📍 *Location Check-In Recorded!*\n\n` +
         `👤 Employee: *${emp.name}*\n` +
         `⏰ Time: *${this.formatWallClockTime(wallClockTime)}*\n` +
@@ -507,7 +547,8 @@ export class TelegramBotService {
 
       await this.calculator.calculateDailyRecord(emp.id, eventDate);
 
-      await ctx.reply(
+      await this.replyPrivately(
+        ctx,
         `📸 *Photo Check-In Captured!*\n\n` +
         `👤 Employee: *${emp.name}*\n` +
         `⏰ Time: *${this.formatWallClockTime(wallClockTime)}*\n` +
@@ -517,27 +558,26 @@ export class TelegramBotService {
       );
     });
 
-    // ── Bot Added / Promoted in Group Handler ──────────────────────────────
+    // ── Bot Added / Promoted in Group Handler (DM only, never posts in group) ──
     this.bot.on('my_chat_member', async (ctx) => {
       const update = ctx.myChatMember;
       if (!update?.chat || update.chat.type === 'private') return;
       const newStatus = update.new_chat_member?.status;
       const chatIdStr = String(update.chat.id);
       logger.info(`Bot membership updated in group ${chatIdStr}: ${newStatus}`);
-      if (newStatus === 'member' || newStatus === 'administrator') {
+      if ((newStatus === 'member' || newStatus === 'administrator') && update.from?.id) {
         const allowed = this.isAllowedGroup(chatIdStr);
-        await ctx
-          .reply(
-            `🤖 *AttendanceAI Bot Connected!*\n\n` +
-            `🆔 *Group Chat ID:* \`${chatIdStr}\`\n` +
-            `📋 *Status:* ${
-              allowed
-                ? '✅ Ready to record Clock In / Clock Out messages (`time in 9:00`, `clock out 18:00`, `out early`).'
-                : `⚠️ Group ID \`${chatIdStr}\` is not in \`TELEGRAM_ALLOWED_GROUP_IDS\` on Render — add it or clear that env var.`
-            }`,
-            { parse_mode: 'Markdown' }
-          )
-          .catch(() => {});
+        await this.sendDirectMessage(
+          update.from.id,
+          `🤖 *AttendanceAI Bot Connected to Group!*\n\n` +
+          `🆔 *Group Chat ID:* \`${chatIdStr}\`\n` +
+          `📋 *Status:* ${
+            allowed
+              ? '✅ Ready to record Clock In / Clock Out messages silently from the group and send confirmations here in DM.'
+              : `⚠️ Group ID \`${chatIdStr}\` is not in \`TELEGRAM_ALLOWED_GROUP_IDS\` on Render — add it or clear that env var.`
+          }`,
+          { parse_mode: 'Markdown' }
+        );
       }
     });
 
@@ -613,7 +653,8 @@ export class TelegramBotService {
       extraDetails = `\n⏱ *Total Work Today:* ${hrs}h ${mins}m`;
     }
 
-    await ctx.reply(
+    await this.replyPrivately(
+      ctx,
       `${successHeadline}\n\n` +
       `👤 Employee: *${emp.name}* (\`${emp.employeeCode}\`)\n` +
       `⏰ Time: *${timeStr}*\n` +
@@ -651,7 +692,8 @@ export class TelegramBotService {
     const usualIn = emp.users?.[0]?.usualTimeIn || emp.workSchedules?.find((s) => s.isWorkday)?.scheduledInTime || '09:00';
     const usualOut = emp.users?.[0]?.usualTimeOut || emp.workSchedules?.find((s) => s.isWorkday)?.scheduledOutTime || '18:00';
 
-    await ctx.reply(
+    await this.replyPrivately(
+      ctx,
       `📊 *Today's Attendance Status — ${toISODateString(today)}*\n\n` +
       `👤 *${emp.name}* (\`${emp.employeeCode}\`)\n` +
       `📌 *Status:* *${record?.status || 'PENDING'}*\n` +
@@ -669,7 +711,8 @@ export class TelegramBotService {
    */
   private async handleLoginCodeRequest(ctx: Context): Promise<void> {
     const frontendUrl = this.getFrontendUrl();
-    await ctx.reply(
+    await this.replyPrivately(
+      ctx,
       `🔐 *Web Portal Sign-In Updated*\n\n` +
       `Telegram OTP login is disabled. Sign in on the web portal using your *Employee Code* and *Short Passkey* created by your Administrator.\n\n` +
       `🌐 Portal: ${frontendUrl}/login`,
@@ -687,7 +730,8 @@ export class TelegramBotService {
 
     if (parts.length < 3) {
       const today = toISODateString(toDateOnly(new Date()));
-      await ctx.reply(
+      await this.replyPrivately(
+        ctx,
         `📝 *Usage for Attendance Regularization:*\n\n` +
         `\`/regularize <YYYY-MM-DD> <IN_TIME> <OUT_TIME> <REASON>\`\n\n` +
         `*Example:*\n` +
@@ -741,7 +785,8 @@ export class TelegramBotService {
       },
     });
 
-    await ctx.reply(
+    await this.replyPrivately(
+      ctx,
       `✅ *Regularization Request Submitted!*\n\n` +
       `📅 Date: *${dateStr}*\n` +
       `⏰ Requested In: *${inTime}* ${outTime ? `| Out: *${outTime}*` : ''}\n` +
@@ -817,7 +862,7 @@ export class TelegramBotService {
     });
 
     if (!adminUser || (adminUser.role !== 'ADMIN' && adminUser.role !== 'MANAGER')) {
-      await ctx.reply('⚠️ Only administrators can approve or reject attendance regularizations.');
+      await this.replyPrivately(ctx, '⚠️ Only administrators can approve or reject attendance regularizations.');
       return;
     }
 
@@ -827,12 +872,12 @@ export class TelegramBotService {
     });
 
     if (!reg) {
-      await ctx.reply('⚠️ Regularization request not found.');
+      await this.replyPrivately(ctx, '⚠️ Regularization request not found.');
       return;
     }
 
     if (reg.status !== RegularizationStatus.PENDING) {
-      await ctx.reply(`ℹ️ This request has already been ${reg.status}.`);
+      await this.replyPrivately(ctx, `ℹ️ This request has already been ${reg.status}.`);
       return;
     }
 
@@ -993,7 +1038,7 @@ export class TelegramBotService {
       );
       return;
     }
-    await this.processMessage(msg, ctx.chat.id, ctx);
+    await this.processMessage(msg, ctx.chat.id);
   }
 
   private async handlePrivateAttendanceText(
@@ -1049,8 +1094,7 @@ export class TelegramBotService {
 
   private async processMessage(
     msg: Message.TextMessage,
-    chatId: number,
-    ctx?: Context
+    chatId: number
   ): Promise<void> {
     const chatIdStr = String(chatId);
     const telegramUserId = String(msg.from?.id ?? 'unknown');
@@ -1155,14 +1199,13 @@ export class TelegramBotService {
         },
       });
 
-      if (!employee && ctx) {
-        await ctx
-          .reply(
-            `📝 Saved for Admin review — Telegram ID \`${telegramUserId}\` is not linked to an employee yet.\n` +
-            `Ask your Admin to add your Telegram ID or start your message with your Employee Code (e.g. \`EMP001 clock in 9:00\`).`,
-            { parse_mode: 'Markdown', reply_parameters: { message_id: msg.message_id } }
-          )
-          .catch(() => {});
+      if (!employee) {
+        await this.sendDirectMessage(
+          telegramUserId,
+          `📝 Attendance message saved for Admin review — Telegram ID \`${telegramUserId}\` is not linked to an employee yet.\n` +
+          `Ask your Admin to add your Telegram ID or start your message with your Employee Code (e.g. \`EMP001 clock in 9:00\`).`,
+          { parse_mode: 'Markdown' }
+        );
       }
       return;
     }
@@ -1177,22 +1220,19 @@ export class TelegramBotService {
         messageDate,
       });
 
-      if (ctx) {
-        const displayTime =
-          aiResult.timeText || this.formatWallClockTime(toBusinessWallClockDate(messageDate));
-        const label =
-          aiResult.eventType === AttendanceEventType.CHECK_IN
-            ? 'Clock In'
-            : aiResult.eventType === AttendanceEventType.CHECK_OUT
-              ? 'Clock Out'
-              : aiResult.eventType.replace(/_/g, ' ');
-        await ctx
-          .reply(
-            `✅ *${employee.name}* (\`${employee.employeeCode}\`): *${label}* recorded (${displayTime})`,
-            { parse_mode: 'Markdown', reply_parameters: { message_id: msg.message_id } }
-          )
-          .catch(() => {});
-      }
+      const displayTime =
+        aiResult.timeText || this.formatWallClockTime(toBusinessWallClockDate(messageDate));
+      const label =
+        aiResult.eventType === AttendanceEventType.CHECK_IN
+          ? 'Clock In'
+          : aiResult.eventType === AttendanceEventType.CHECK_OUT
+            ? 'Clock Out'
+            : aiResult.eventType.replace(/_/g, ' ');
+      await this.sendDirectMessage(
+        telegramUserId,
+        `✅ *${employee.name}* (\`${employee.employeeCode}\`): *${label}* recorded (${displayTime}) for *${toISODateString(toDateOnly(messageDate))}*.`,
+        { parse_mode: 'Markdown' }
+      );
     } catch (error) {
       logger.error(`Failed to ingest attendance event for message ${telegramMessage.id}:`, error);
       await prisma.telegramMessage.update({
