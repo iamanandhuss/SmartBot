@@ -202,17 +202,30 @@ export class AuthService {
       throw new UnauthorizedError('Invalid Employee Code or Passkey');
     }
 
-    const user = await prisma.user.findFirst({
+    const users = await prisma.user.findMany({
       where: { employeeId: employee.id },
       orderBy: { createdAt: 'asc' },
     });
 
-    if (!user || !user.isActive) {
-      throw new UnauthorizedError('Invalid Employee Code or Passkey');
+    if (users.length === 0) {
+      throw new UnauthorizedError(
+        'No passkey is configured for this Employee Code yet. Ask your administrator to set your passkey.'
+      );
     }
 
-    if (user.role === UserRole.ADMIN) {
+    if (users.every((u) => u.role === UserRole.ADMIN)) {
       throw new UnauthorizedError('Administrators must sign in on the Admin Login tab.');
+    }
+
+    const staffUsers = users.filter((u) => u.role !== UserRole.ADMIN);
+    const activeStaffUsers = staffUsers.filter((u) => u.isActive);
+    const user =
+      activeStaffUsers.find((u) => Boolean(u.passwordHash)) ??
+      activeStaffUsers[0] ??
+      staffUsers[0];
+
+    if (!user || !user.isActive) {
+      throw new UnauthorizedError('Invalid Employee Code or Passkey');
     }
 
     if (!user.passwordHash) {

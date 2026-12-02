@@ -356,17 +356,17 @@ export class EmployeeService {
       });
       if (!employee) throw new NotFoundError('Employee', id);
 
-      const linkedUser = await tx.user.findFirst({
+      const linkedUsers = await tx.user.findMany({
         where: { employeeId: id },
         orderBy: { createdAt: 'asc' },
       });
 
-      if (linkedUser) {
-        if (linkedUser.role === UserRole.ADMIN) {
+      if (linkedUsers.length > 0) {
+        if (linkedUsers.some((u) => u.role === UserRole.ADMIN) && linkedUsers.every((u) => u.role === UserRole.ADMIN)) {
           throw new ForbiddenError('Administrator password cannot be changed via staff passkey update');
         }
-        await tx.user.update({
-          where: { id: linkedUser.id },
+        await tx.user.updateMany({
+          where: { employeeId: id, role: { not: UserRole.ADMIN } },
           data: { passwordHash, isActive: true },
         });
       } else {

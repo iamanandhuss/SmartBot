@@ -7,6 +7,7 @@ jest.mock('../../src/config/database', () => ({
     },
     user: {
       findFirst: jest.fn(),
+      findMany: jest.fn(),
       update: jest.fn(),
     },
   },
@@ -74,7 +75,7 @@ describe('Employee Code + Passkey Authentication & Classification', () => {
       };
 
       mockPrisma.employee.findFirst.mockResolvedValue(emp);
-      mockPrisma.user.findFirst.mockResolvedValue(viewerUser);
+      mockPrisma.user.findMany.mockResolvedValue([viewerUser]);
       mockPrisma.user.update.mockResolvedValue(viewerUser);
       mockPrisma.employee.findUnique.mockResolvedValue(emp);
       mockBcryptCompare.mockResolvedValue(true);
@@ -92,19 +93,60 @@ describe('Employee Code + Passkey Authentication & Classification', () => {
       expect(res.tokens.accessToken).toBe('mock-jwt-token');
     });
 
+    it('prefers the passkey-configured user when an employee has multiple linked users', async () => {
+      const emp = {
+        id: 'emp-1',
+        name: 'Anandhu',
+        employeeCode: 'QR',
+        isActive: true,
+        workSchedules: [],
+      };
+      const oldNoPasskey = {
+        id: 'usr-old',
+        role: UserRole.VIEWER,
+        isActive: true,
+        employeeId: 'emp-1',
+        passwordHash: null,
+      };
+      const passkeyUser = {
+        id: 'usr-passkey',
+        email: 'qr@staff.local',
+        name: 'Anandhu',
+        role: UserRole.VIEWER,
+        isActive: true,
+        employeeId: 'emp-1',
+        passwordHash: 'hashed-passkey',
+      };
+
+      mockPrisma.employee.findFirst.mockResolvedValue(emp);
+      mockPrisma.user.findMany.mockResolvedValue([oldNoPasskey, passkeyUser]);
+      mockPrisma.user.update.mockResolvedValue(passkeyUser);
+      mockPrisma.employee.findUnique.mockResolvedValue(emp);
+      mockBcryptCompare.mockResolvedValue(true);
+
+      const res = await authService.loginWithPasskey({
+        employeeCode: 'qr',
+        passkey: '0000',
+      });
+
+      expect(res.user.id).toBe('usr-passkey');
+    });
+
     it('rejects passkey login when passkey does not match', async () => {
       mockPrisma.employee.findFirst.mockResolvedValue({
         id: 'emp-1',
         employeeCode: 'EMP001',
         isActive: true,
       });
-      mockPrisma.user.findFirst.mockResolvedValue({
-        id: 'usr-1',
-        role: UserRole.VIEWER,
-        isActive: true,
-        employeeId: 'emp-1',
-        passwordHash: 'hashed-passkey',
-      });
+      mockPrisma.user.findMany.mockResolvedValue([
+        {
+          id: 'usr-1',
+          role: UserRole.VIEWER,
+          isActive: true,
+          employeeId: 'emp-1',
+          passwordHash: 'hashed-passkey',
+        },
+      ]);
       mockBcryptCompare.mockResolvedValue(false);
 
       await expect(
@@ -118,13 +160,15 @@ describe('Employee Code + Passkey Authentication & Classification', () => {
         employeeCode: 'ADM01',
         isActive: true,
       });
-      mockPrisma.user.findFirst.mockResolvedValue({
-        id: 'usr-admin',
-        role: UserRole.ADMIN,
-        isActive: true,
-        employeeId: 'emp-admin',
-        passwordHash: 'hashed-admin-pw',
-      });
+      mockPrisma.user.findMany.mockResolvedValue([
+        {
+          id: 'usr-admin',
+          role: UserRole.ADMIN,
+          isActive: true,
+          employeeId: 'emp-admin',
+          passwordHash: 'hashed-admin-pw',
+        },
+      ]);
 
       await expect(
         authService.loginWithPasskey({ employeeCode: 'ADM01', passkey: '1234' })
@@ -203,11 +247,13 @@ describe('Employee Code + Passkey Authentication & Classification', () => {
           }),
         },
         user: {
-          findFirst: jest.fn().mockResolvedValue({
-            id: 'usr-admin',
-            role: UserRole.ADMIN,
-          }),
-          update: jest.fn(),
+          findMany: jest.fn().mockResolvedValue([
+            {
+              id: 'usr-admin',
+              role: UserRole.ADMIN,
+            },
+          ]),
+          updateMany: jest.fn(),
         },
       };
       mockPrisma.$transaction.mockImplementation((cb: any) => cb(tx));
@@ -215,7 +261,7 @@ describe('Employee Code + Passkey Authentication & Classification', () => {
       await expect(employeeService.setPasskey('emp-admin', '5678')).rejects.toThrow(
         /Administrator password cannot be changed via staff passkey update/
       );
-      expect(tx.user.update).not.toHaveBeenCalled();
+      expect(tx.user.updateMany).not.toHaveBeenCalled();
     });
   });
 });
