@@ -291,6 +291,23 @@ export class TelegramBotService {
       await this.replyDashboardLink(ctx);
     });
 
+    // ── Command: /groupid, /chatid ─────────────────────────────────────────
+    this.bot.command(['groupid', 'chatid'], async (ctx) => {
+      if (!ctx.chat) return;
+      const chatIdStr = String(ctx.chat.id);
+      const allowed = ctx.chat.type === 'private' ? true : this.isAllowedGroup(chatIdStr);
+      await ctx.reply(
+        `🆔 *Chat ID:* \`${chatIdStr}\`\n` +
+        `💬 *Chat Type:* \`${ctx.chat.type}\`\n` +
+        `📋 *Group Attendance Allowed:* ${
+          allowed
+            ? '✅ Yes'
+            : `❌ No — add \`${chatIdStr}\` to \`TELEGRAM_ALLOWED_GROUP_IDS\` on Render (or leave it empty)`
+        }`,
+        { parse_mode: 'Markdown' }
+      );
+    });
+
     // ── Command: /id, /whoami, /myid ───────────────────────────────────────
     this.bot.command(['id', 'whoami', 'myid'], async (ctx) => {
       const tgId = String(ctx.from?.id);
@@ -498,6 +515,30 @@ export class TelegramBotService {
         `Your visual attendance verification has been recorded! ✅`,
         { parse_mode: 'Markdown' }
       );
+    });
+
+    // ── Bot Added / Promoted in Group Handler ──────────────────────────────
+    this.bot.on('my_chat_member', async (ctx) => {
+      const update = ctx.myChatMember;
+      if (!update?.chat || update.chat.type === 'private') return;
+      const newStatus = update.new_chat_member?.status;
+      const chatIdStr = String(update.chat.id);
+      logger.info(`Bot membership updated in group ${chatIdStr}: ${newStatus}`);
+      if (newStatus === 'member' || newStatus === 'administrator') {
+        const allowed = this.isAllowedGroup(chatIdStr);
+        await ctx
+          .reply(
+            `🤖 *AttendanceAI Bot Connected!*\n\n` +
+            `🆔 *Group Chat ID:* \`${chatIdStr}\`\n` +
+            `📋 *Status:* ${
+              allowed
+                ? '✅ Ready to record Clock In / Clock Out messages (`time in 9:00`, `clock out 18:00`, `out early`).'
+                : `⚠️ Group ID \`${chatIdStr}\` is not in \`TELEGRAM_ALLOWED_GROUP_IDS\` on Render — add it or clear that env var.`
+            }`,
+            { parse_mode: 'Markdown' }
+          )
+          .catch(() => {});
+      }
     });
 
     // ── Text Messages (Group & Private) ────────────────────────────────────
