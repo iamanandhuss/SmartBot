@@ -5,6 +5,7 @@ import { prisma } from '../../config/database';
 import { logger } from '../../config/logger';
 import { NotFoundError, ConflictError, ValidationError, ForbiddenError } from '../../middleware/error.middleware';
 import { Weekday } from '../../types/prisma-shim';
+import { AttendanceCalculationService } from '../attendance/attendance-calculation.service';
 
 const PASSKEY_SALT_ROUNDS = 12;
 
@@ -94,6 +95,8 @@ function serializeEmployee(emp: any) {
 }
 
 export class EmployeeService {
+  private calculator = new AttendanceCalculationService();
+
   async create(dto: CreateEmployeeDto) {
     const cleanCode = dto.employeeCode.trim();
     const cleanName = dto.name.trim();
@@ -350,6 +353,10 @@ export class EmployeeService {
 
       return updatedEmp;
     });
+
+    if (dto.schedule) {
+      await this.calculator.recalculateEmployeeRecords(employee.id);
+    }
 
     // Re-fetch serialized state cleanly if passwordHash updated
     const finalEmp = await this.findById(employee.id);

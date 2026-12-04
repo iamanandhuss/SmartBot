@@ -247,6 +247,53 @@ export class AttendanceCalculationService {
   }
 
   /**
+   * Recalculate existing attendance records for one employee (e.g. after updating their schedule)
+   * while preserving finalized ABSENT status on past workdays.
+   */
+  async recalculateEmployeeRecords(employeeId: string, limit = 60): Promise<void> {
+    const findMany = (prisma as any).attendanceRecord?.findMany;
+    if (!findMany) return;
+
+    const existing = await findMany({
+      where: { employeeId },
+      select: { date: true, status: true },
+      orderBy: { date: 'desc' },
+      take: limit,
+    });
+
+    const today = toDateOnly(new Date());
+    for (const row of existing) {
+      try {
+        await this.calculateDailyRecord(employeeId, new Date(row.date));
+        if (row.date < today && row.status === AttendanceStatus.ABSENT) {
+          const weekday = getWeekday(row.date) as Weekday;
+          const [refreshed, sched] = await Promise.all([
+            prisma.attendanceRecord.findUnique({
+              where: { employeeId_date: { employeeId, date: row.date } },
+              select: { id: true, status: true },
+            }),
+            prisma.workSchedule.findUnique({
+              where: { employeeId_weekday: { employeeId, weekday } },
+              select: { isWorkday: true },
+            }),
+          ]);
+          if (refreshed?.status === AttendanceStatus.PENDING && sched?.isWorkday) {
+            await prisma.attendanceRecord.update({
+              where: { id: refreshed.id },
+              data: { status: AttendanceStatus.ABSENT, calculatedAt: new Date() },
+            });
+          }
+        }
+      } catch (err) {
+        logger.error(
+          `Error recalculating record for ${employeeId} on ${toISODateString(row.date)}:`,
+          err
+        );
+      }
+    }
+  }
+
+  /**
    * Recalculate all employees for a date range (e.g., end-of-day job).
    */
   async recalculateRange(startDate: Date, endDate: Date): Promise<void> {

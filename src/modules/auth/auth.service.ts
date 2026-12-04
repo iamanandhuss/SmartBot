@@ -12,6 +12,7 @@ import {
 } from '../../middleware/error.middleware';
 import { JwtPayload } from '../../middleware/auth.middleware';
 import { UserRole, Weekday } from '@prisma/client';
+import { AttendanceCalculationService } from '../attendance/attendance-calculation.service';
 
 const SALT_ROUNDS = 12;
 
@@ -74,6 +75,8 @@ function generateTokens(payload: JwtPayload): AuthTokens {
 }
 
 export class AuthService {
+  private calculator = new AttendanceCalculationService();
+
   private async buildAuthResponse(user: {
     id: string;
     email: string;
@@ -372,6 +375,8 @@ export class AuthService {
           })),
         });
       });
+
+      await this.calculator.recalculateEmployeeRecords(targetEmployeeId);
 
       logger.info(
         `User ${updatedUser.name} (${userId}) updated usual schedule in User DB to ${dto.usualTimeIn} - ${dto.usualTimeOut} and synchronized with Employee ${targetEmployeeId}`
