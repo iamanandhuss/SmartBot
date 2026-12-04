@@ -177,7 +177,7 @@ export class ScheduledAlertsService {
               `Good day, *${emp.name}*!\n` +
               `You have not clocked in yet for today (*${dateKey}*).\n` +
               `Your regular check-in time is *${targetInStr}*.\n\n` +
-              `👉 Use the buttons below or send /punch to check in now.`,
+              `👉 Please log your Check In on the web dashboard or in your attendance group.`,
               { parse_mode: 'Markdown' }
             ).catch((err) => {
               logger.warn(`Could not send late alert to ${emp.name} (${emp.telegramId}): ${err.message}`);
@@ -227,7 +227,7 @@ export class ScheduledAlertsService {
           `🔔 *Punch Out Reminder*\n\n` +
           `Hi *${rec.employee.name}*,\n` +
           `You checked in today, but no check-out has been recorded yet.\n\n` +
-          `👉 Please send /punch or click *🔴 Punch Out* if you have finished work for the day!`,
+          `👉 Please log your Check Out on the web dashboard or in your attendance group if you have finished work for the day!`,
           { parse_mode: 'Markdown' }
         ).catch((err) => {
           logger.warn(`Could not send punch-out reminder to ${rec.employee.name}: ${err.message}`);

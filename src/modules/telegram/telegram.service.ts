@@ -41,7 +41,6 @@ export class TelegramBotService {
    */
   private getMainKeyboard() {
     return Markup.keyboard([
-      ['🟢 Punch In', '🔴 Punch Out'],
       ['☕ Start Break', '🔙 End Break'],
       ['📊 My Status', '📝 Regularize'],
       ['🌐 Open Dashboard'],
@@ -269,10 +268,6 @@ export class TelegramBotService {
 
     return Markup.inlineKeyboard([
       [
-        Markup.button.callback('🟢 Punch In', 'action_punch_in'),
-        Markup.button.callback('🔴 Punch Out', 'action_punch_out'),
-      ],
-      [
         Markup.button.callback('☕ Start Break', 'action_break_start'),
         Markup.button.callback('🔙 End Break', 'action_break_end'),
       ],
@@ -302,11 +297,11 @@ export class TelegramBotService {
         `👤 *Employee:* *${emp.name}* (\`${emp.employeeCode}\`${groupLabel})\n` +
         `🆔 *Telegram ID:* \`${tgId}\`\n\n` +
         `Web sign-in uses your *Employee Code* (\`${emp.employeeCode}\`) and the *Passkey* set by your Administrator.\n` +
-        `👇 *Use the buttons below to Punch In, Punch Out, or check status:*`,
+        `👇 *Use the buttons below to check status, log breaks, or open the dashboard:*`,
         { parse_mode: 'Markdown', ...this.getMainKeyboard() }
       );
 
-      await this.replyPrivately(ctx, `⚡ *Quick Punch Actions:*`, {
+      await this.replyPrivately(ctx, `⚡ *Quick Actions:*`, {
         parse_mode: 'Markdown',
         ...this.getPunchInlineKeyboard(),
       });
@@ -388,16 +383,6 @@ export class TelegramBotService {
     });
 
     // ── Inline Button Action Handlers ──────────────────────────────────────
-    this.bot.action('action_punch_in', async (ctx) => {
-      await ctx.answerCbQuery();
-      await this.recordDirectEvent(ctx, AttendanceEventType.CHECK_IN, '🟢 *Punched In Successfully!*');
-    });
-
-    this.bot.action('action_punch_out', async (ctx) => {
-      await ctx.answerCbQuery();
-      await this.recordDirectEvent(ctx, AttendanceEventType.CHECK_OUT, '🔴 *Punched Out Successfully!*');
-    });
-
     this.bot.action('action_break_start', async (ctx) => {
       await ctx.answerCbQuery();
       await this.recordDirectEvent(ctx, AttendanceEventType.BREAK_START, '☕ *Break Started!* Take a rest.');
@@ -977,14 +962,6 @@ export class TelegramBotService {
       const lower = msg.text.trim().toLowerCase();
 
       // Quick keyboard button clicks
-      if (lower === '🟢 punch in' || lower === 'punch in') {
-        await this.recordDirectEvent(ctx, AttendanceEventType.CHECK_IN, '🟢 *Punched In Successfully!*');
-        return;
-      }
-      if (lower === '🔴 punch out' || lower === 'punch out') {
-        await this.recordDirectEvent(ctx, AttendanceEventType.CHECK_OUT, '🔴 *Punched Out Successfully!*');
-        return;
-      }
       if (lower === '☕ start break' || lower === '☕ break' || lower === 'break') {
         await this.recordDirectEvent(ctx, AttendanceEventType.BREAK_START, '☕ *Break Started!*');
         return;
@@ -1025,7 +1002,7 @@ export class TelegramBotService {
       // Default fallback in private chat
       await ctx.reply(
         `👋 *Hello! Welcome to AttendanceAI.*\n\n` +
-        `Use the buttons below to punch in/out or check your status, or sign in on the web portal with your Employee Code & Passkey:`,
+        `Use the buttons below to check your status, log breaks, or sign in on the web portal with your Employee Code & Passkey:`,
         { parse_mode: 'Markdown', ...this.getMainKeyboard() }
       );
       return;
