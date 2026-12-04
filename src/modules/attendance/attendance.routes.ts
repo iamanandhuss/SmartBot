@@ -7,6 +7,7 @@ import { sendSuccess, sendPaginated } from '../../utils/response.utils';
 import { NotFoundError } from '../../middleware/error.middleware';
 import { AttendanceCalculationService } from './attendance-calculation.service';
 import { PreallocatedLeaveService } from './preallocated-leave.service';
+import { AttendanceEditService } from './attendance-edit.service';
 import { toBusinessWallClockDate, toDateOnly, toISODateString, getDateRange } from '../../utils/date.utils';
 import { AttendanceEventType, LeaveType, RegularizationStatus, ReviewStatus } from '../../types/prisma-shim';
 import { getTelegramBotService } from '../telegram/telegram.service';
@@ -86,6 +87,7 @@ async function computePunctualityStats(employeeId: string) {
 const router = Router();
 const calculator = new AttendanceCalculationService();
 const preallocatedLeaveService = new PreallocatedLeaveService();
+const attendanceEditService = new AttendanceEditService();
 
 // GET /attendance/daily?date=YYYY-MM-DD
 router.get(
@@ -1212,6 +1214,206 @@ router.get(
         department,
       });
       sendSuccess(res, calendar);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// ─── Admin / Manager Attendance Editing & Manual Corrections ────────────────
+const HHMM_OR_EMPTY_REGEX = /^(([01]\d|2[0-3]):[0-5]\d)?$/;
+const ATTENDANCE_STATUS_OPTIONS = [
+  'AUTO',
+  'PRESENT',
+  'ABSENT',
+  'LEAVE',
+  'PERMISSION',
+  'HOLIDAY',
+  'WEEKEND',
+  'PENDING',
+];
+const ATTENDANCE_EVENT_TYPES = [
+  'CHECK_IN',
+  'CHECK_OUT',
+  'LEAVE',
+  'PERMISSION_EARLY_OUT',
+  'PERMISSION_LATE_IN',
+  'PERMISSION_ABSENCE',
+  'BREAK_START',
+  'BREAK_END',
+];
+
+// GET /attendance/records/:id — fetch record + granular events for editing
+router.get(
+  '/records/:id',
+  authenticate,
+  requireManager,
+  [param('id').notEmpty()],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const record = await attendanceEditService.getRecordWithEvents(String(req.params.id));
+      sendSuccess(res, record);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// PATCH /attendance/records/:id — edit daily check-in/out times, status, and note
+router.patch(
+  '/records/:id',
+  authenticate,
+  requireManager,
+  [
+    param('id').notEmpty(),
+    body('checkInTime')
+      .optional({ values: 'null' })
+      .isString()
+      .matches(HHMM_OR_EMPTY_REGEX)
+      .withMessage('checkInTime must be HH:MM or empty'),
+    body('checkOutTime')
+      .optional({ values: 'null' })
+      .isString()
+      .matches(HHMM_OR_EMPTY_REGEX)
+      .withMessage('checkOutTime must be HH:MM or empty'),
+    body('status').optional({ values: 'null' }).isIn(ATTENDANCE_STATUS_OPTIONS),
+    body('note').optional({ values: 'null' }).isString(),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const updated = await attendanceEditService.updateRecordById(String(req.params.id), {
+        checkInTime: req.body.checkInTime,
+        checkOutTime: req.body.checkOutTime,
+        status: req.body.status,
+        note: req.body.note,
+        changedBy: req.user?.email || req.user?.userId || 'Admin',
+      });
+      sendSuccess(res, updated);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// PUT /attendance/records — edit/create daily attendance record by (employeeId, date)
+router.put(
+  '/records',
+  authenticate,
+  requireManager,
+  [
+    body('employeeId').notEmpty().isString(),
+    body('date').isISO8601().withMessage('Valid date required (YYYY-MM-DD)'),
+    body('checkInTime')
+      .optional({ values: 'null' })
+      .isString()
+      .matches(HHMM_OR_EMPTY_REGEX)
+      .withMessage('checkInTime must be HH:MM or empty'),
+    body('checkOutTime')
+      .optional({ values: 'null' })
+      .isString()
+      .matches(HHMM_OR_EMPTY_REGEX)
+      .withMessage('checkOutTime must be HH:MM or empty'),
+    body('status').optional({ values: 'null' }).isIn(ATTENDANCE_STATUS_OPTIONS),
+    body('note').optional({ values: 'null' }).isString(),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const updated = await attendanceEditService.upsertRecordByEmployeeAndDate({
+        employeeId: String(req.body.employeeId),
+        date: String(req.body.date),
+        checkInTime: req.body.checkInTime,
+        checkOutTime: req.body.checkOutTime,
+        status: req.body.status,
+        note: req.body.note,
+        changedBy: req.user?.email || req.user?.userId || 'Admin',
+      });
+      sendSuccess(res, updated);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// POST /attendance/events — add manual attendance event for an employee/date
+router.post(
+  '/events',
+  authenticate,
+  requireManager,
+  [
+    body('employeeId').notEmpty().isString(),
+    body('date').isISO8601().withMessage('Valid date required (YYYY-MM-DD)'),
+    body('eventType').isIn(ATTENDANCE_EVENT_TYPES),
+    body('time').matches(/^([01]\d|2[0-3]):[0-5]\d$/).withMessage('time must be HH:MM'),
+    body('note').optional({ values: 'null' }).isString(),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const created = await attendanceEditService.createManualEvent({
+        employeeId: String(req.body.employeeId),
+        date: String(req.body.date),
+        eventType: req.body.eventType as AttendanceEventType,
+        time: String(req.body.time),
+        note: req.body.note,
+        changedBy: req.user?.email || req.user?.userId || 'Admin',
+      });
+      sendSuccess(res, created, 201);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// PATCH /attendance/events/:id — edit individual parsed/manual attendance event
+router.patch(
+  '/events/:id',
+  authenticate,
+  requireManager,
+  [
+    param('id').notEmpty(),
+    body('eventType').optional().isIn(ATTENDANCE_EVENT_TYPES),
+    body('time').optional().matches(/^([01]\d|2[0-3]):[0-5]\d$/).withMessage('time must be HH:MM'),
+    body('note').optional({ values: 'null' }).isString(),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const updated = await attendanceEditService.updateEvent({
+        eventId: String(req.params.id),
+        eventType: req.body.eventType as AttendanceEventType | undefined,
+        time: req.body.time,
+        note: req.body.note,
+        changedBy: req.user?.email || req.user?.userId || 'Admin',
+      });
+      sendSuccess(res, updated);
+    } catch (err) {
+      next(err);
+    }
+  }
+);
+
+// DELETE /attendance/events/:id — soft-delete event & recalculate daily summary
+router.delete(
+  '/events/:id',
+  authenticate,
+  requireManager,
+  [
+    param('id').notEmpty(),
+    query('reason').optional().isString(),
+    body('reason').optional({ values: 'null' }).isString(),
+  ],
+  validate,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const removed = await attendanceEditService.deleteEvent({
+        eventId: String(req.params.id),
+        reason: (req.body?.reason as string | undefined) || (req.query?.reason as string | undefined),
+        changedBy: req.user?.email || req.user?.userId || 'Admin',
+      });
+      sendSuccess(res, { deletedId: removed.id });
     } catch (err) {
       next(err);
     }
