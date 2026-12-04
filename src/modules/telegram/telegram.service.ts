@@ -592,6 +592,21 @@ export class TelegramBotService {
     return `${String(h12).padStart(2, '0')}:${String(mins).padStart(2, '0')} ${period}`;
   }
 
+  private formatAttendanceDisplayTime(timeText: string | undefined, messageDate: Date): string {
+    if (timeText) {
+      const m = timeText.match(/^(\d{1,2}):(\d{2})$/);
+      if (m) {
+        const h24 = parseInt(m[1], 10);
+        const mins = m[2];
+        const period = h24 >= 12 ? 'PM' : 'AM';
+        const h12 = h24 % 12 || 12;
+        return `${String(h12).padStart(2, '0')}:${mins} ${period}`;
+      }
+      return timeText;
+    }
+    return this.formatWallClockTime(toBusinessWallClockDate(messageDate));
+  }
+
   /**
    * Record direct attendance event triggered via button or private chat text.
    */
@@ -993,7 +1008,8 @@ export class TelegramBotService {
       }
 
       // Parse natural-language time in / out / leave messages sent directly in private chat
-      const aiResult = await this.aiParser.parseMessage(msg.text);
+      const messageDate = new Date(msg.date * 1000);
+      const aiResult = await this.aiParser.parseMessage(msg.text, messageDate);
       if (aiResult.isAttendanceMessage && aiResult.eventType !== AttendanceEventType.UNKNOWN) {
         await this.handlePrivateAttendanceText(ctx, msg, aiResult);
         return;
@@ -1059,7 +1075,7 @@ export class TelegramBotService {
       messageDate,
     });
 
-    const displayTime = aiResult.timeText || this.formatWallClockTime(toBusinessWallClockDate(messageDate));
+    const displayTime = this.formatAttendanceDisplayTime(aiResult.timeText, messageDate);
     await ctx.reply(
       `✅ *${aiResult.eventType.replace(/_/g, ' ')} Recorded!*\n\n` +
       `👤 Employee: *${employee.name}* (\`${employee.employeeCode}\`)\n` +
@@ -1090,8 +1106,9 @@ export class TelegramBotService {
 
     // Check whether the user prefixed their Employee Code (e.g. "EMP001 clock in 9:00")
     const NON_CODE_KEYWORDS = new Set([
-      'in', 'out', 'time', 'clock', 'clocked', 'check', 'checked',
-      'punch', 'punched', 'login', 'logout', 'start', 'started', 'done',
+      'in', 'out', 'time', 'timein', 'timeout', 'clock', 'clockin', 'clocked', 'clockout',
+      'check', 'checkin', 'checked', 'checkout', 'punch', 'punchin', 'punched', 'punchout',
+      'login', 'logout', 'start', 'started', 'done',
       'today', 'early', 'late', 'permission', 'need', 'leaving', 'on',
       'taking', 'sick', 'emergency', 'annual', 'good', 'morning', 'off',
     ]);
@@ -1123,7 +1140,7 @@ export class TelegramBotService {
 
     // AI Parse
     logger.info(`Processing group ${chatIdStr} message ${msg.message_id} from user ${telegramUserId}: "${trimmedText}"`);
-    const aiResult = await this.aiParser.parseMessage(textForParser);
+    const aiResult = await this.aiParser.parseMessage(textForParser, messageDate);
 
     let parseStatus: ParseStatus = ParseStatus.IGNORED;
     if (aiResult.isAttendanceMessage) {
@@ -1197,8 +1214,7 @@ export class TelegramBotService {
         messageDate,
       });
 
-      const displayTime =
-        aiResult.timeText || this.formatWallClockTime(toBusinessWallClockDate(messageDate));
+      const displayTime = this.formatAttendanceDisplayTime(aiResult.timeText, messageDate);
       const label =
         aiResult.eventType === AttendanceEventType.CHECK_IN
           ? 'Clock In'

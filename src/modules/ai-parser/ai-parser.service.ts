@@ -2,6 +2,7 @@ import { GoogleGenerativeAI, GenerativeModel } from '@google/generative-ai';
 import { config } from '../../config/env';
 import { logger } from '../../config/logger';
 import { AttendanceEventType, LeaveType } from '../../types/prisma-shim';
+import { toBusinessWallClockDate } from '../../utils/date.utils';
 
 export interface AiParseResult {
   isAttendanceMessage: boolean;
@@ -19,10 +20,23 @@ export interface AiParseResult {
 // Handles common attendance message patterns LOCALLY before calling AI.
 // This ensures messages are processed even if Gemini API is down.
 
+function isCurrentWallClockPm(referenceDate: Date): boolean {
+  const wallClock = toBusinessWallClockDate(referenceDate);
+  return wallClock.getUTCHours() >= 12;
+}
+
+function resolveMeridiemHint(text: string, referenceDate: Date): boolean {
+  if (/\bmorning\b/i.test(text)) return false;
+  if (/\b(?:evening|night|afternoon)\b/i.test(text)) return true;
+  return isCurrentWallClockPm(referenceDate);
+}
+
 function formatTimeMatch(
   hourRaw: string,
   minuteRaw: string | undefined,
-  meridiemRaw: string | undefined
+  meridiemRaw: string | undefined,
+  referenceDate: Date = new Date(),
+  fullText: string = ''
 ): string | null {
   let hours = parseInt(hourRaw, 10);
   const minutes = minuteRaw !== undefined ? parseInt(minuteRaw, 10) : 0;
@@ -31,21 +45,58 @@ function formatTimeMatch(
     return null;
   }
 
-  const meridiem = meridiemRaw?.toLowerCase();
+  const meridiem = meridiemRaw?.replace(/\./g, '').trim().toLowerCase();
   if (meridiem) {
     if (hours < 1 || hours > 12) return null;
     if (meridiem === 'pm' && hours < 12) hours += 12;
     if (meridiem === 'am' && hours === 12) hours = 0;
-  } else if (hours < 0 || hours > 23) {
-    return null;
+  } else {
+    if (hours < 0 || hours > 23) return null;
+    const isExplicitMidnight = hourRaw.trim() === '0' || hourRaw.trim() === '00';
+    const wallHour = toBusinessWallClockDate(referenceDate).getUTCHours();
+    if (!isExplicitMidnight && hours >= 1 && hours <= 11 && resolveMeridiemHint(fullText, referenceDate)) {
+      hours += 12;
+    } else if (hours === 12 && wallHour === 0 && !/\b(?:noon|afternoon|pm)\b/i.test(fullText)) {
+      hours = 0;
+    }
   }
 
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
 }
 
-export function ruleBasedParse(text: string): AiParseResult | null {
-  // Strip optional leading bot @mention cleanly
-  const cleaned = text.replace(/^\s*@\w+\s+/i, '').trim();
+function normalizeParsedClockTime(
+  timeText: string,
+  rawMessage: string,
+  referenceDate: Date
+): string {
+  const match = timeText.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!match) return timeText;
+
+  let hours = parseInt(match[1], 10);
+  const minutes = match[2];
+  const hasExplicitMeridiem = /\b(?:a\.?m\.?|p\.?m\.?)\b/i.test(rawMessage);
+  const hasExplicit24h = /\b(?:00|1[3-9]|2[0-3])[.:h\s]\d{2}\b/.test(rawMessage);
+
+  if (!hasExplicitMeridiem && !hasExplicit24h && hours >= 1 && hours <= 11 && resolveMeridiemHint(rawMessage, referenceDate)) {
+    hours += 12;
+  }
+
+  return `${String(hours).padStart(2, '0')}:${minutes}`;
+}
+
+function stripGroupRosterSuffix(text: string): string {
+  return text
+    .replace(/(?:[,;\s]+|\r?\n+)remaining\s+users?\b[\s\S]*$/i, '')
+    .trim();
+}
+
+export function ruleBasedParse(
+  text: string,
+  referenceDate: Date = new Date()
+): AiParseResult | null {
+  // Strip optional leading bot @mention and trailing team "Remaining users..." notes
+  const withoutMention = text.replace(/^\s*@\w+\s+/i, '').trim();
+  const cleaned = stripGroupRosterSuffix(withoutMention);
   const lower = cleaned.toLowerCase();
   if (!lower) return null;
 
@@ -106,22 +157,21 @@ export function ruleBasedParse(text: string): AiParseResult | null {
   }
 
   // ── CHECK_IN patterns (with explicit time) ─────────────────────────────
-  // Handles: "In 8.36(-6)", "Time in 9.45(-15)", "clock in 9:30 am", "check-in 8.45 early", "9:30 in"
-  const timeSpec = String.raw`(\d{1,2})(?:[.:h\s](\d{2}))?\s*(am|pm)?(?:\s*\(([+-]?\d+)\))?`;
+  // Handles: "In 9.00", "In 8.36(-6)", "Time in 9.45(-15)", "clock in 9:30 am", "9:30 in"
+  const timeSpec = String.raw`(\d{1,2})(?:[.:h\s](\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?(?:[,;\s]*\(([+-]?\d+)(?:\)|\())?`;
   const checkInAction = String.raw`(?:time[\s-]*in|clock(?:ed)?[\s-]*in|check(?:ed)?[\s-]*in|punch(?:ed)?[\s-]*in|log(?:ged)?[\s-]*in|login|start(?:ed)?|(?:good\s+)?morning|in)`;
   const checkOutAction = String.raw`(?:time[\s-]*out|clock(?:ed)?[\s-]*out|check(?:ed)?[\s-]*out|punch(?:ed)?[\s-]*out|log(?:ged)?[\s-]*out|sign(?:ed)?[\s-]*out|logout|out|done)`;
-  const trailingQualifiers = String.raw`(?:\s+(?:early|late|on\s*time|now|today|for\s+today|for\s+the\s+day|ist))*`;
+  const trailingQualifiers = String.raw`(?:\s+(?:early|late|on\s*time|now|today|for\s+today|for\s+the\s+day|ist|morning|afternoon|evening|night))*[\s.,!]*`;
 
   const checkInTimedRegexes = [
-    new RegExp(String.raw`^(?:early\s+)?${checkInAction}\s*[:@\-]?\s*${timeSpec}${trailingQualifiers}$`, 'i'),
+    new RegExp(String.raw`^(?:early\s+)?${checkInAction}\s*(?:[:@\-]|at\s+)?\s*${timeSpec}${trailingQualifiers}$`, 'i'),
     new RegExp(String.raw`^${timeSpec}\s+${checkInAction}${trailingQualifiers}$`, 'i'),
   ];
 
   for (const regex of checkInTimedRegexes) {
     const match = lower.match(regex);
     if (match) {
-      // Bare single-digit without colon/am/pm is accepted (e.g. "in 9", "clock in 8")
-      const formatted = formatTimeMatch(match[1], match[2], match[3]);
+      const formatted = formatTimeMatch(match[1], match[2], match[3], referenceDate, lower);
       if (!formatted) return null;
       const offset = match[4] ? parseInt(match[4], 10) : 0;
       return {
@@ -137,16 +187,16 @@ export function ruleBasedParse(text: string): AiParseResult | null {
   }
 
   // ── CHECK_OUT patterns (with explicit time) ────────────────────────────
-  // Handles: "out 9.00", "time out 18:30", "clock out 5.30 pm early", "early out 17:00"
+  // Handles: "out 9.00", "time out 9.00", "time out 18:30", "clock out 5.30 pm early", "early out 17:00"
   const checkOutTimedRegexes = [
-    new RegExp(String.raw`^(?:early\s+)?${checkOutAction}\s*[:@\-]?\s*${timeSpec}${trailingQualifiers}$`, 'i'),
+    new RegExp(String.raw`^(?:early\s+)?${checkOutAction}\s*(?:[:@\-]|at\s+)?\s*${timeSpec}${trailingQualifiers}$`, 'i'),
     new RegExp(String.raw`^${timeSpec}\s+${checkOutAction}${trailingQualifiers}$`, 'i'),
   ];
 
   for (const regex of checkOutTimedRegexes) {
     const match = lower.match(regex);
     if (match) {
-      const formatted = formatTimeMatch(match[1], match[2], match[3]);
+      const formatted = formatTimeMatch(match[1], match[2], match[3], referenceDate, lower);
       if (!formatted) return null;
       const offset = match[4] ? parseInt(match[4], 10) : 0;
       return {
@@ -206,7 +256,7 @@ Your ONLY job is to parse employee attendance messages into structured JSON.
 2. NEVER assume a message is attendance-related if it is unrelated (e.g., greetings, random chat).
 3. Base your eventType classification on actual message content.
 4. Report your true confidence (0.0–1.0). Use < 0.75 for ambiguous or unclear messages.
-5. The timezone context is Asia/Kolkata (IST, UTC+5:30). Times in messages are local IST times.
+5. The timezone context is Asia/Kolkata (IST, UTC+5:30). Times in messages are local IST times in 24-hour "HH:MM" format. If am/pm is omitted on a 12-hour time (e.g. "out 9.00" or "in 6.00"), use AM when "Message sent at" is AM and PM (+12h) when "Message sent at" is PM unless the message explicitly says morning/evening/am/pm.
 
 ## Event Types
 - CHECK_IN: Employee reporting arrival/start of work. Keywords: "in", "time in", "login", "start"
@@ -218,9 +268,10 @@ Your ONLY job is to parse employee attendance messages into structured JSON.
 - UNKNOWN: Cannot determine.
 
 ## Time Format Examples
-- "8.36(-6)" → timeText: "8:36", offsetMinutes: -6
-- "In 9.45(-15)" → eventType: CHECK_IN, timeText: "9:45", offsetMinutes: -15
-- "out 9.00" → eventType: CHECK_OUT, timeText: "9:00", offsetMinutes: 0
+- "8.36(-6)" (sent at AM) → timeText: "08:36", offsetMinutes: -6
+- "In 9.00" (sent at AM) → eventType: CHECK_IN, timeText: "09:00"
+- "out 9.00" (sent at AM) → eventType: CHECK_OUT, timeText: "09:00"
+- "out 9.00" (sent at PM) → eventType: CHECK_OUT, timeText: "21:00"
 - "Time in 09:30" → eventType: CHECK_IN, timeText: "09:30"
 - "Time in 8 00" → eventType: CHECK_IN, timeText: "8:00"
 - "Today off as per the scrum meeting" → eventType: LEAVE, isAttendanceMessage: true, confidence: 0.85
@@ -279,9 +330,9 @@ export class AiParserService {
     throw lastError;
   }
 
-  async parseMessage(messageText: string): Promise<AiParseResult> {
+  async parseMessage(messageText: string, referenceDate: Date = new Date()): Promise<AiParseResult> {
     // ── Step 1: Try rule-based parsing first (fast, no API call) ──────────
-    const ruleResult = ruleBasedParse(messageText);
+    const ruleResult = ruleBasedParse(messageText, referenceDate);
     if (ruleResult) {
       logger.info(`Rule-based attendance parse completed (${ruleResult.eventType}, confidence: ${ruleResult.confidence})`);
       return ruleResult;
@@ -293,7 +344,9 @@ export class AiParserService {
       return this.uncertainAttendanceResult(messageText, 'No AI model available and no rule matched');
     }
 
-    const prompt = `Parse this attendance message:\n\n"${messageText}"`;
+    const wallClock = toBusinessWallClockDate(referenceDate);
+    const currentIstStr = `${String(wallClock.getUTCHours()).padStart(2, '0')}:${String(wallClock.getUTCMinutes()).padStart(2, '0')} IST (${wallClock.getUTCHours() >= 12 ? 'PM' : 'AM'})`;
+    const prompt = `Message sent at: ${currentIstStr}\nParse this attendance message:\n\n"${messageText}"`;
     logger.debug('Sending an unclassified message to the AI attendance parser');
 
     try {
@@ -339,10 +392,14 @@ export class AiParserService {
         ? Math.min(rawConfidence, 0.4)
         : rawConfidence;
 
+      const normalizedTimeText = isValidClockTime(parsed.timeText)
+        ? normalizeParsedClockTime(parsed.timeText, messageText, referenceDate)
+        : undefined;
+
       const parseResult: AiParseResult = {
         isAttendanceMessage: true,
         eventType,
-        timeText: isValidClockTime(parsed.timeText) ? parsed.timeText : undefined,
+        timeText: normalizedTimeText,
         offsetMinutes: hasInvalidOffset ? undefined : typeof parsed.offsetMinutes === 'number' ? parsed.offsetMinutes : undefined,
         leaveType: allowedLeaveTypes.includes(parsed.leaveType) ? parsed.leaveType as LeaveType : undefined,
         permissionNote: typeof parsed.permissionNote === 'string' ? parsed.permissionNote.slice(0, 500) : undefined,
