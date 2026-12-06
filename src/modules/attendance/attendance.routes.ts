@@ -6,8 +6,9 @@ import { validate } from '../../middleware/validate.middleware';
 import { sendSuccess, sendPaginated } from '../../utils/response.utils';
 import { NotFoundError } from '../../middleware/error.middleware';
 import { AttendanceCalculationService } from './attendance-calculation.service';
-import { PreallocatedLeaveService } from './preallocated-leave.service';
+import { PreallocatedLeaveService, parseYmdToDateOnly } from './preallocated-leave.service';
 import { AttendanceEditService } from './attendance-edit.service';
+import { computeEndpointAttendanceMetrics } from './attendance-metrics';
 import { toBusinessWallClockDate, toDateOnly, toISODateString, getDateRange } from '../../utils/date.utils';
 import { AttendanceEventType, LeaveType, RegularizationStatus, ReviewStatus } from '../../types/prisma-shim';
 import { getTelegramBotService } from '../telegram/telegram.service';
@@ -111,20 +112,45 @@ router.get(
         where,
         include: {
           employee: {
-            select: { id: true, name: true, employeeCode: true, department: true },
+            select: {
+              id: true,
+              name: true,
+              employeeCode: true,
+              department: true,
+              workSchedules: {
+                select: {
+                  weekday: true,
+                  isWorkday: true,
+                  scheduledInTime: true,
+                  scheduledOutTime: true,
+                  isOvernightShift: true,
+                  graceMinutes: true,
+                },
+              },
+            },
           },
         },
         orderBy: { employee: { name: 'asc' } },
       });
 
-      sendSuccess(res, records);
+      const enriched = records.map((r) => {
+        const { workSchedules, ...empMeta } = r.employee;
+        const metrics = computeEndpointAttendanceMetrics(r, workSchedules);
+        return {
+          ...r,
+          employee: empMeta,
+          ...metrics,
+        };
+      });
+
+      sendSuccess(res, enriched);
     } catch (err) {
       next(err);
     }
   }
 );
 
-// GET /attendance/employee/:employeeId?startDate=&endDate=
+// GET /attendance/employee/:employeeId?startDate=&endDate=&page=&limit=&includeFuture=
 router.get(
   '/employee/:employeeId',
   authenticate,
@@ -134,41 +160,77 @@ router.get(
     query('endDate').optional().isISO8601(),
     query('page').optional().isInt({ min: 1 }),
     query('limit').optional().isInt({ min: 1, max: 100 }),
+    query('includeFuture').optional().isBoolean(),
   ],
   validate,
   async (req: Request, res: Response, next: NextFunction) => {
     try {
-      const { employeeId } = req.params;
+      const employeeId = String(req.params.employeeId);
       const isViewer = req.user?.role === 'VIEWER';
       const targetEmployeeId = (isViewer && req.user?.employeeId)
         ? req.user.employeeId
         : employeeId;
 
       const page = Number(req.query.page ?? 1);
-      const limit = Number(req.query.limit ?? 30);
+      const limit = Number(req.query.limit ?? 15);
       const skip = (page - 1) * limit;
 
+      const today = toDateOnly(new Date());
+      await calculator.ensureDailyRecords(today);
+
+      const includeFuture = req.query.includeFuture === 'true';
+      const parsedStart = req.query.startDate
+        ? parseYmdToDateOnly(String(req.query.startDate))
+        : undefined;
+      const parsedEnd = req.query.endDate
+        ? parseYmdToDateOnly(String(req.query.endDate))
+        : undefined;
+
+      const effectiveEnd = includeFuture
+        ? parsedEnd
+        : parsedEnd && parsedEnd < today
+        ? parsedEnd
+        : today;
+
       const where: any = { employeeId: targetEmployeeId };
-      if (req.query.startDate) where.date = { gte: new Date(req.query.startDate as string) };
-      if (req.query.endDate) {
-        where.date = { ...(where.date ?? {}), lte: new Date(req.query.endDate as string) };
+      if (parsedStart || effectiveEnd) {
+        where.date = {
+          ...(parsedStart ? { gte: parsedStart } : {}),
+          ...(effectiveEnd ? { lte: effectiveEnd } : {}),
+        };
       }
 
-      const [records, total] = await Promise.all([
+      const [records, total, schedules] = await Promise.all([
         prisma.attendanceRecord.findMany({
           where,
           include: {
             leavePermissions: true,
-            employee: { select: { id: true, name: true, employeeCode: true } },
+            employee: { select: { id: true, name: true, employeeCode: true, department: true } },
           },
           orderBy: { date: 'desc' },
           skip,
           take: limit,
         }),
         prisma.attendanceRecord.count({ where }),
+        prisma.workSchedule.findMany({
+          where: { employeeId: targetEmployeeId },
+          select: {
+            weekday: true,
+            isWorkday: true,
+            scheduledInTime: true,
+            scheduledOutTime: true,
+            isOvernightShift: true,
+            graceMinutes: true,
+          },
+        }),
       ]);
 
-      sendPaginated(res, records, total, page, limit);
+      const enriched = records.map((r) => ({
+        ...r,
+        ...computeEndpointAttendanceMetrics(r, schedules),
+      }));
+
+      sendPaginated(res, enriched, total, page, limit);
     } catch (err) {
       next(err);
     }
@@ -812,15 +874,21 @@ router.get(
 
       const lastEv = todayEvents[0] || null;
       const presenceStatus = computePresenceStatus(todayRecord, lastEv);
+      const enrichedRecent = recentRecords.map((r) => ({
+        ...r,
+        ...computeEndpointAttendanceMetrics(r, employee.workSchedules),
+      }));
 
       sendSuccess(res, {
         todayDate: toISODateString(today),
         serverTime: wallNow.toISOString(),
         employee,
-        todayRecord,
+        todayRecord: todayRecord
+          ? { ...todayRecord, ...computeEndpointAttendanceMetrics(todayRecord, employee.workSchedules) }
+          : null,
         presenceStatus,
         todayEvents,
-        recentRecords,
+        recentRecords: enrichedRecent,
         punctuality,
         pendingRegularizationsCount,
         pendingLeavesCount,
