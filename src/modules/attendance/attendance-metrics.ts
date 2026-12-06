@@ -19,8 +19,10 @@ export interface EndpointAttendanceMetrics {
   scheduledOutTime: string | null;
   isWorkday: boolean;
   earlyInMinutes: number;
+  lateInMinutes: number;
   inStatus: InPointStatus;
   lateOutMinutes: number;
+  earlyOutMinutes: number;
   outStatus: OutPointStatus;
   overallNetMinutes: number | null;
   overallLabel: string;
@@ -91,6 +93,7 @@ export function computeEndpointAttendanceMetrics(
     scheduledMinutes?: number | null;
     lateMinutes: number;
     earlyDepartureMinutes: number;
+    overtimeMinutes?: number;
   },
   schedules: ScheduleWindow[]
 ): EndpointAttendanceMetrics {
@@ -107,14 +110,23 @@ export function computeEndpointAttendanceMetrics(
       grace: config.attendance.lateGraceMinutes,
       isWorkday: true,
     });
+    const fallbackLateOut = (record.overtimeMinutes ?? 0) > 0 ? record.overtimeMinutes! : 0;
     return {
       scheduledInTime: null,
       scheduledOutTime: null,
       isWorkday: true,
       earlyInMinutes: 0,
-      inStatus: record.firstCheckIn ? 'ON_TIME' : null,
-      lateOutMinutes: 0,
-      outStatus: record.lastCheckOut ? 'ON_TIME' : null,
+      lateInMinutes: record.lateMinutes > 0 ? record.lateMinutes : 0,
+      inStatus: record.lateMinutes > 0 ? 'LATE' : record.firstCheckIn ? 'ON_TIME' : null,
+      lateOutMinutes: fallbackLateOut,
+      earlyOutMinutes: record.earlyDepartureMinutes > 0 ? record.earlyDepartureMinutes : 0,
+      outStatus: record.earlyDepartureMinutes > 0
+        ? 'EARLY'
+        : fallbackLateOut > 0
+        ? 'OVERTIME'
+        : record.lastCheckOut
+        ? 'ON_TIME'
+        : null,
       ...overall,
     };
   }
@@ -137,8 +149,10 @@ export function computeEndpointAttendanceMetrics(
       scheduledOutTime: schedule.scheduledOutTime,
       isWorkday: false,
       earlyInMinutes: 0,
+      lateInMinutes: 0,
       inStatus: record.firstCheckIn ? 'ON_TIME' : null,
       lateOutMinutes: record.lastCheckOut && worked > 0 ? worked : 0,
+      earlyOutMinutes: 0,
       outStatus: record.lastCheckOut && worked > 0 ? 'OVERTIME' : null,
       ...overall,
     };
@@ -157,6 +171,7 @@ export function computeEndpointAttendanceMetrics(
 
   // Independent Check-In variance (not derived from OUT)
   let earlyInMinutes = 0;
+  let lateInMinutes = 0;
   let inStatus: InPointStatus = null;
   if (record.firstCheckIn) {
     const rawInDiff = diffMinutes(record.firstCheckIn, scheduledIn);
@@ -164,6 +179,7 @@ export function computeEndpointAttendanceMetrics(
       earlyInMinutes = Math.abs(rawInDiff);
       inStatus = 'EARLY';
     } else if (rawInDiff > grace) {
+      lateInMinutes = Math.max(record.lateMinutes, rawInDiff - grace);
       inStatus = 'LATE';
     } else {
       inStatus = 'ON_TIME';
@@ -172,10 +188,12 @@ export function computeEndpointAttendanceMetrics(
 
   // Independent Check-Out variance (not derived from IN)
   let lateOutMinutes = 0;
+  let earlyOutMinutes = 0;
   let outStatus: OutPointStatus = null;
   if (record.lastCheckOut) {
     const rawOutDiff = diffMinutes(record.lastCheckOut, scheduledOut);
     if (rawOutDiff < -grace) {
+      earlyOutMinutes = Math.max(record.earlyDepartureMinutes, Math.abs(rawOutDiff) - grace);
       outStatus = 'EARLY';
     } else if (rawOutDiff > 0) {
       lateOutMinutes = rawOutDiff;
@@ -200,8 +218,10 @@ export function computeEndpointAttendanceMetrics(
     scheduledOutTime: schedule.scheduledOutTime,
     isWorkday: true,
     earlyInMinutes,
+    lateInMinutes,
     inStatus,
     lateOutMinutes,
+    earlyOutMinutes,
     outStatus,
     ...overall,
   };

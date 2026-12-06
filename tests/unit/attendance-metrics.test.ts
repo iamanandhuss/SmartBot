@@ -295,4 +295,44 @@ describe('computeEndpointAttendanceMetrics', () => {
     );
     expect(absent.overallLabel).toBe('Absent');
   });
+
+  it('exposes lateInMinutes, earlyOutMinutes, and falls back when schedules are missing', () => {
+    const withSchedule = computeEndpointAttendanceMetrics(
+      {
+        date: thursday,
+        status: 'PRESENT',
+        firstCheckIn: new Date('2026-12-03T09:15:00.000Z'),
+        lastCheckOut: new Date('2026-12-03T17:30:00.000Z'),
+        workingMinutes: 495,
+        scheduledMinutes: 540,
+        lateMinutes: 0,
+        earlyDepartureMinutes: 0,
+      },
+      monToFriSchedules
+    );
+    expect(withSchedule.inStatus).toBe('LATE');
+    expect(withSchedule.lateInMinutes).toBe(10);
+    expect(withSchedule.outStatus).toBe('EARLY');
+    expect(withSchedule.earlyOutMinutes).toBe(25);
+
+    const noScheduleFallback = computeEndpointAttendanceMetrics(
+      {
+        date: thursday,
+        status: 'PRESENT',
+        firstCheckIn: new Date('2026-12-03T09:20:00.000Z'),
+        lastCheckOut: new Date('2026-12-03T18:45:00.000Z'),
+        workingMinutes: 565,
+        scheduledMinutes: 540,
+        lateMinutes: 15,
+        earlyDepartureMinutes: 0,
+        overtimeMinutes: 15,
+      },
+      []
+    );
+    expect(noScheduleFallback.inStatus).toBe('LATE');
+    expect(noScheduleFallback.lateInMinutes).toBe(15);
+    expect(noScheduleFallback.outStatus).toBe('OVERTIME');
+    expect(noScheduleFallback.lateOutMinutes).toBe(15);
+    expect(noScheduleFallback.overallLabel).toBe('Extra (+25m)');
+  });
 });
