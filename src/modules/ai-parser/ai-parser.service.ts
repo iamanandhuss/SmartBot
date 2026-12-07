@@ -16,6 +16,13 @@ export interface AiParseResult {
   rawMessage: string;
 }
 
+export interface ParseContext {
+  hasOpenCheckInToday?: boolean;
+  scheduledInTime?: string;
+  scheduledOutTime?: string;
+  isOvernightShift?: boolean;
+}
+
 // ─── Rule-based pre-parser ────────────────────────────────────────────────────
 // Handles common attendance message patterns LOCALLY before calling AI.
 // This ensures messages are processed even if Gemini API is down.
@@ -86,13 +93,123 @@ function normalizeParsedClockTime(
 
 function stripGroupRosterSuffix(text: string): string {
   return text
-    .replace(/(?:[,;\s]+|\r?\n+)remaining\s+users?\b[\s\S]*$/i, '')
+    .replace(
+      /(?:[,;\s]+|\r?\n+)(?:remaining|reming|rem|bal(?:ance)?)\s+(?:users?|usrs?)\b[\s\S]*$/i,
+      ''
+    )
     .trim();
+}
+
+function parseOffsetToken(raw?: string): number {
+  if (!raw) return 0;
+  const compact = raw.replace(/\s+/g, '');
+  const trailingSignMatch = compact.match(/^(\d+)([+-])$/);
+  if (trailingSignMatch) {
+    const num = parseInt(trailingSignMatch[1], 10);
+    return trailingSignMatch[2] === '-' ? -num : num;
+  }
+  const leadingSignMatch = compact.match(/^([+-]?\d+)$/);
+  if (leadingSignMatch) {
+    return parseInt(leadingSignMatch[1], 10);
+  }
+  return 0;
+}
+
+function parseClockFromGroups(
+  hourOrCompactRaw: string,
+  minuteRaw: string | undefined,
+  meridiemRaw: string | undefined,
+  referenceDate: Date,
+  fullText: string
+): string | null {
+  if (minuteRaw === undefined && /^\d{3,4}$/.test(hourOrCompactRaw)) {
+    const hRaw = hourOrCompactRaw.length === 3 ? hourOrCompactRaw[0] : hourOrCompactRaw.slice(0, 2);
+    const mRaw = hourOrCompactRaw.length === 3 ? hourOrCompactRaw.slice(1) : hourOrCompactRaw.slice(2);
+    return formatTimeMatch(hRaw, mRaw, meridiemRaw, referenceDate, fullText);
+  }
+  return formatTimeMatch(hourOrCompactRaw, minuteRaw, meridiemRaw, referenceDate, fullText);
+}
+
+function parseHhMmToMinutes(time24: string): number | null {
+  const m = time24.match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  return parseInt(m[1], 10) * 60 + parseInt(m[2], 10);
+}
+
+function inferBarePunchEventType(
+  formattedTime24: string,
+  lowerText: string,
+  context?: ParseContext
+): { eventType: AttendanceEventType; confidence: number; reason: string } {
+  const punchMins = parseHhMmToMinutes(formattedTime24) ?? 0;
+
+  if (/\bmorning\b/i.test(lowerText)) {
+    if (context?.hasOpenCheckInToday && context.isOvernightShift) {
+      return {
+        eventType: AttendanceEventType.CHECK_OUT,
+        confidence: 0.9,
+        reason: 'open overnight check-in + morning punch',
+      };
+    }
+    return {
+      eventType: AttendanceEventType.CHECK_IN,
+      confidence: 0.9,
+      reason: 'bare clock punch with morning hint',
+    };
+  }
+
+  if (context?.hasOpenCheckInToday !== undefined) {
+    if (context.hasOpenCheckInToday) {
+      return {
+        eventType: AttendanceEventType.CHECK_OUT,
+        confidence: 0.9,
+        reason: 'employee already has open check-in today',
+      };
+    }
+
+    if (context.scheduledInTime && context.scheduledOutTime && !context.isOvernightShift) {
+      const inMins = parseHhMmToMinutes(context.scheduledInTime);
+      const outMins = parseHhMmToMinutes(context.scheduledOutTime);
+      if (
+        inMins !== null &&
+        outMins !== null &&
+        punchMins >= outMins - 60 &&
+        Math.abs(punchMins - outMins) < Math.abs(punchMins - inMins)
+      ) {
+        return {
+          eventType: AttendanceEventType.CHECK_OUT,
+          confidence: 0.85,
+          reason: 'bare clock punch aligns with scheduled check-out',
+        };
+      }
+    }
+
+    return {
+      eventType: AttendanceEventType.CHECK_IN,
+      confidence: 0.9,
+      reason: 'no open check-in recorded yet today',
+    };
+  }
+
+  if (/\b(?:evening|night)\b/i.test(lowerText) || punchMins >= 16 * 60) {
+    return {
+      eventType: AttendanceEventType.CHECK_OUT,
+      confidence: 0.85,
+      reason: 'bare evening/night clock punch',
+    };
+  }
+
+  return {
+    eventType: AttendanceEventType.CHECK_IN,
+    confidence: 0.85,
+    reason: 'bare daytime clock punch',
+  };
 }
 
 export function ruleBasedParse(
   text: string,
-  referenceDate: Date = new Date()
+  referenceDate: Date = new Date(),
+  context?: ParseContext
 ): AiParseResult | null {
   // Strip optional leading bot @mention and trailing team "Remaining users..." notes
   const withoutMention = text.replace(/^\s*@\w+\s+/i, '').trim();
@@ -101,20 +218,34 @@ export function ruleBasedParse(
   if (!lower) return null;
 
   // ── LEAVE patterns ─────────────────────────────────────────────────────
-  // "today off", "today leave", "off today", "today off as per scrum meeting"
-  if (/(?:today\s+(?:off|leave|absent|holiday))|(?:(?:off|leave|absent)\s+today)/i.test(lower)) {
+  const hasNegatedLeave = /\b(?:no|not\s+(?:taking|on)|cancel(?:led)?|without)\s+(?:a\s+)?(?:leave|off|holiday)\b/i.test(
+    lower
+  );
+
+  // "today off", "today leave", "off today", "Today evening shift leave..."
+  if (
+    !hasNegatedLeave &&
+    (/\btoday(?:'s)?\b[\s\S]{0,40}\b(?:off|leave|absent|holiday)\b/i.test(lower) ||
+      /\b(?:off|leave|absent|holiday)\b[\s\S]{0,25}\btoday\b/i.test(lower))
+  ) {
     return {
       isAttendanceMessage: true,
       eventType: AttendanceEventType.LEAVE,
       leaveType: LeaveType.OTHER,
+      permissionNote: cleaned,
       confidence: 0.9,
       reasoning: 'Rule-based: matched leave/off pattern',
       rawMessage: text,
     };
   }
 
-  // "on leave", "taking leave", "sick leave", "emergency leave"
-  if (/(?:on\s+leave|taking\s+leave|sick\s+leave|emergency\s+leave|not\s+coming)/i.test(lower)) {
+  // "on leave", "taking leave", "sick leave", "emergency leave", "casual leave"
+  if (
+    !hasNegatedLeave &&
+    /\b(?:on\s+leave|taking\s+leave|sick\s+leave|emergency\s+leave|casual\s+leave|annual\s+leave|planned\s+leave|not\s+coming|won'?t\s+come|unable\s+to\s+(?:come|join|attend))\b/i.test(
+      lower
+    )
+  ) {
     let leaveType = LeaveType.OTHER;
     if (/sick/i.test(lower)) leaveType = LeaveType.SICK_LEAVE;
     if (/emergency/i.test(lower)) leaveType = LeaveType.EMERGENCY_LEAVE;
@@ -123,6 +254,7 @@ export function ruleBasedParse(
       isAttendanceMessage: true,
       eventType: AttendanceEventType.LEAVE,
       leaveType,
+      permissionNote: cleaned,
       confidence: 0.9,
       reasoning: 'Rule-based: matched leave keyword',
       rawMessage: text,
@@ -156,64 +288,76 @@ export function ruleBasedParse(
     };
   }
 
+  // Reject durations like "in 10 minutes" or "2 hours"
+  const containsDurationExpression = /\b\d+(?:[.,]\d+)?\s*(?:minutes?|mins?|min|hours?|hrs?|hr|seconds?|secs?|days?)\b/i.test(lower);
+
   // ── CHECK_IN patterns (with explicit time) ─────────────────────────────
-  // Handles: "In 9.00", "In 8.36(-6)", "Time in 9.45(-15)", "clock in 9:30 am", "9:30 in"
-  const timeSpec = String.raw`(\d{1,2})(?:[.:h\s](\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?(?:[,;\s]*\(([+-]?\d+)(?:\)|\())?`;
-  const checkInAction = String.raw`(?:time[\s-]*in|clock(?:ed)?[\s-]*in|check(?:ed)?[\s-]*in|punch(?:ed)?[\s-]*in|log(?:ged)?[\s-]*in|login|start(?:ed)?|(?:good\s+)?morning|in)`;
-  const checkOutAction = String.raw`(?:time[\s-]*out|clock(?:ed)?[\s-]*out|check(?:ed)?[\s-]*out|punch(?:ed)?[\s-]*out|log(?:ged)?[\s-]*out|sign(?:ed)?[\s-]*out|logout|out|done)`;
-  const trailingQualifiers = String.raw`(?:\s+(?:early|late|on\s*time|now|today|for\s+today|for\s+the\s+day|ist|morning|afternoon|evening|night))*[\s.,!]*`;
+  // Handles: "In 9.00", "In 8.36(-6)", "in 11.43(13-)", "Time in 9.45(-15)", "tym in 9.10", "in 836", "9:30 in"
+  const offsetSpec = String.raw`(?:[,;\s]*[(\[]\s*([+-]?\s*\d+|\d+\s*[+-])\s*[)\](]?)?`;
+  const timeSpec = String.raw`(\d{3,4}|\d{1,2})(?:(?:[.:h\s]|,(?=\d{2}))(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?${offsetSpec}`;
+  const checkInAction = String.raw`(?:t(?:ime|im|ym)?[\s._-]*in|clock(?:ed)?[\s._-]*in|check(?:ed)?[\s._-]*in|punch(?:ed)?[\s._-]*in|log(?:ged)?[\s._-]*in|login|start(?:ed)?|(?:good\s+)?morning|gm|in)`;
+  const checkOutAction = String.raw`(?:t(?:ime|im|ym)?[\s._-]*out|clock(?:ed)?[\s._-]*out|check(?:ed)?[\s._-]*out|punch(?:ed)?[\s._-]*out|log(?:ged)?[\s._-]*out|sign(?:ed)?[\s._-]*out|logout|out|done)`;
+  const actionSeparator = String.raw`\s*(?:[:@\-.,]|at\s+)?\s*`;
+  const trailingQualifiers = String.raw`(?:\s+(?:early|late|on\s*time|now|today|for\s+today|for\s+the\s+day|ist|morning|afternoon|evening|night|sorry|wfh|ot|overtime|ok|pls|please|thanks|thx))*(?:\s*\([^()\d]{1,24}\))?[\s.,!👍✅🙏🙂]*`;
 
   const checkInTimedRegexes = [
-    new RegExp(String.raw`^(?:early\s+)?${checkInAction}\s*(?:[:@\-]|at\s+)?\s*${timeSpec}${trailingQualifiers}$`, 'i'),
+    new RegExp(String.raw`^(?:early\s+)?${checkInAction}${actionSeparator}${timeSpec}${trailingQualifiers}$`, 'i'),
     new RegExp(String.raw`^${timeSpec}\s+${checkInAction}${trailingQualifiers}$`, 'i'),
+    new RegExp(String.raw`^(\d{1,2})(?:(?:[.:h\s]|,(?=\d{2}))(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\s+${checkInAction}${offsetSpec}${trailingQualifiers}$`, 'i'),
   ];
 
-  for (const regex of checkInTimedRegexes) {
-    const match = lower.match(regex);
-    if (match) {
-      const formatted = formatTimeMatch(match[1], match[2], match[3], referenceDate, lower);
-      if (!formatted) return null;
-      const offset = match[4] ? parseInt(match[4], 10) : 0;
-      return {
-        isAttendanceMessage: true,
-        eventType: AttendanceEventType.CHECK_IN,
-        timeText: formatted,
-        offsetMinutes: offset || undefined,
-        confidence: 0.95,
-        reasoning: `Rule-based: matched check-in pattern "${match[0]}"`,
-        rawMessage: text,
-      };
+  if (!containsDurationExpression) {
+    for (const regex of checkInTimedRegexes) {
+      const match = lower.match(regex);
+      if (match) {
+        const formatted = parseClockFromGroups(match[1], match[2], match[3], referenceDate, lower);
+        if (!formatted) return null;
+        const offset = parseOffsetToken(match[4]);
+        return {
+          isAttendanceMessage: true,
+          eventType: AttendanceEventType.CHECK_IN,
+          timeText: formatted,
+          offsetMinutes: offset || undefined,
+          confidence: 0.95,
+          reasoning: `Rule-based: matched check-in pattern "${match[0]}"`,
+          rawMessage: text,
+        };
+      }
     }
   }
 
   // ── CHECK_OUT patterns (with explicit time) ────────────────────────────
-  // Handles: "out 9.00", "time out 9.00", "time out 18:30", "clock out 5.30 pm early", "early out 17:00"
+  // Handles: "out 9.00", "time out 9.00", "out 11.43(13-)", "clock out 5.30 pm early", "early out 17:00"
   const checkOutTimedRegexes = [
-    new RegExp(String.raw`^(?:early\s+)?${checkOutAction}\s*(?:[:@\-]|at\s+)?\s*${timeSpec}${trailingQualifiers}$`, 'i'),
+    new RegExp(String.raw`^(?:early\s+)?${checkOutAction}${actionSeparator}${timeSpec}${trailingQualifiers}$`, 'i'),
     new RegExp(String.raw`^${timeSpec}\s+${checkOutAction}${trailingQualifiers}$`, 'i'),
+    new RegExp(String.raw`^(\d{1,2})(?:(?:[.:h\s]|,(?=\d{2}))(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\s+${checkOutAction}${offsetSpec}${trailingQualifiers}$`, 'i'),
   ];
 
-  for (const regex of checkOutTimedRegexes) {
-    const match = lower.match(regex);
-    if (match) {
-      const formatted = formatTimeMatch(match[1], match[2], match[3], referenceDate, lower);
-      if (!formatted) return null;
-      const offset = match[4] ? parseInt(match[4], 10) : 0;
-      return {
-        isAttendanceMessage: true,
-        eventType: AttendanceEventType.CHECK_OUT,
-        timeText: formatted,
-        offsetMinutes: offset || undefined,
-        confidence: 0.95,
-        reasoning: `Rule-based: matched check-out pattern "${match[0]}"`,
-        rawMessage: text,
-      };
+  if (!containsDurationExpression) {
+    for (const regex of checkOutTimedRegexes) {
+      const match = lower.match(regex);
+      if (match) {
+        const formatted = parseClockFromGroups(match[1], match[2], match[3], referenceDate, lower);
+        if (!formatted) return null;
+        const offset = parseOffsetToken(match[4]);
+        return {
+          isAttendanceMessage: true,
+          eventType: AttendanceEventType.CHECK_OUT,
+          timeText: formatted,
+          offsetMinutes: offset || undefined,
+          confidence: 0.95,
+          reasoning: `Rule-based: matched check-out pattern "${match[0]}"`,
+          rawMessage: text,
+        };
+      }
     }
   }
 
   // ── Bare / early CHECK_IN & CHECK_OUT without explicit clock time ──────
-  const bareCheckInAction = String.raw`(?:time[\s-]*in|clock(?:ed)?[\s-]*in|check(?:ed)?[\s-]*in|punch(?:ed)?[\s-]*in|log(?:ged)?[\s-]*in|login|in)`;
-  if (new RegExp(String.raw`^(?:early\s+)?${bareCheckInAction}${trailingQualifiers}$`, 'i').test(lower)) {
+  const strictBareQualifiers = String.raw`(?:\s+(?:early|late|on\s*time|now|today|for\s+today|for\s+the\s+day|ist|morning|afternoon|evening|night))*[\s.,!👍✅🙏🙂]*`;
+  const bareCheckInAction = String.raw`(?:t(?:ime|im|ym)?[\s._-]*in|clock(?:ed)?[\s._-]*in|check(?:ed)?[\s._-]*in|punch(?:ed)?[\s._-]*in|log(?:ged)?[\s._-]*in|login|in)`;
+  if (new RegExp(String.raw`^(?:early\s+)?${bareCheckInAction}${strictBareQualifiers}$`, 'i').test(lower)) {
     return {
       isAttendanceMessage: true,
       eventType: AttendanceEventType.CHECK_IN,
@@ -223,8 +367,8 @@ export function ruleBasedParse(
     };
   }
 
-  const bareCheckOutAction = String.raw`(?:time[\s-]*out|clock(?:ed)?[\s-]*out|check(?:ed)?[\s-]*out|punch(?:ed)?[\s-]*out|log(?:ged)?[\s-]*out|sign(?:ed)?[\s-]*out|logout|out|done)`;
-  if (new RegExp(String.raw`^(?:early\s+)?${bareCheckOutAction}${trailingQualifiers}$`, 'i').test(lower)) {
+  const bareCheckOutAction = String.raw`(?:t(?:ime|im|ym)?[\s._-]*out|clock(?:ed)?[\s._-]*out|check(?:ed)?[\s._-]*out|punch(?:ed)?[\s._-]*out|log(?:ged)?[\s._-]*out|sign(?:ed)?[\s._-]*out|logout|out|done)`;
+  if (new RegExp(String.raw`^(?:early\s+)?${bareCheckOutAction}${strictBareQualifiers}$`, 'i').test(lower)) {
     return {
       isAttendanceMessage: true,
       eventType: AttendanceEventType.CHECK_OUT,
@@ -232,6 +376,44 @@ export function ruleBasedParse(
       reasoning: 'Rule-based: check-out / clock-out keyword',
       rawMessage: text,
     };
+  }
+
+  // ── Keyword-less bare clock-time punches: "8.58 (+2)", "11.43(13-)", "09:15", "6.30 pm" ──
+  // Requires either an explicit clock separator + 2 digits (8.58, 09:15, 8h30) OR explicit am/pm.
+  if (!containsDurationExpression) {
+    const bareClockWithSep = new RegExp(
+      String.raw`^(\d{1,2})[.:h](\d{2})\s*(a\.?m\.?|p\.?m\.?)?${offsetSpec}${trailingQualifiers}$`,
+      'i'
+    );
+    const bareClockWithMeridiem = new RegExp(
+      String.raw`^(\d{1,2})\s*(a\.?m\.?|p\.?m\.?)${offsetSpec}${trailingQualifiers}$`,
+      'i'
+    );
+
+    const sepMatch = lower.match(bareClockWithSep);
+    const merMatch = !sepMatch ? lower.match(bareClockWithMeridiem) : null;
+    const bareMatch = sepMatch || merMatch;
+
+    if (bareMatch) {
+      const hRaw = bareMatch[1];
+      const mRaw = sepMatch ? bareMatch[2] : '00';
+      const merRaw = sepMatch ? bareMatch[3] : bareMatch[2];
+      const offRaw = sepMatch ? bareMatch[4] : bareMatch[3];
+      const formatted = formatTimeMatch(hRaw, mRaw, merRaw, referenceDate, lower);
+      if (!formatted) return null;
+
+      const offset = parseOffsetToken(offRaw);
+      const inferred = inferBarePunchEventType(formatted, lower, context);
+      return {
+        isAttendanceMessage: true,
+        eventType: inferred.eventType,
+        timeText: formatted,
+        offsetMinutes: offset || undefined,
+        confidence: inferred.confidence,
+        reasoning: `Rule-based bare punch: ${inferred.reason}`,
+        rawMessage: text,
+      };
+    }
   }
 
   // No rule matched → return null, let AI handle it
@@ -268,13 +450,16 @@ Your ONLY job is to parse employee attendance messages into structured JSON.
 - UNKNOWN: Cannot determine.
 
 ## Time Format Examples
-- "8.36(-6)" (sent at AM) → timeText: "08:36", offsetMinutes: -6
+- "8.36(-6)" (sent at AM, no open check-in) → eventType: CHECK_IN, timeText: "08:36", offsetMinutes: -6
+- "8.58 (+2)" (sent at AM, no open check-in) → eventType: CHECK_IN, timeText: "08:58", offsetMinutes: 2
+- "in 11.43(13-)" → eventType: CHECK_IN, timeText: "11:43", offsetMinutes: -13
 - "In 9.00" (sent at AM) → eventType: CHECK_IN, timeText: "09:00"
 - "out 9.00" (sent at AM) → eventType: CHECK_OUT, timeText: "09:00"
 - "out 9.00" (sent at PM) → eventType: CHECK_OUT, timeText: "21:00"
 - "Time in 09:30" → eventType: CHECK_IN, timeText: "09:30"
 - "Time in 8 00" → eventType: CHECK_IN, timeText: "8:00"
 - "Today off as per the scrum meeting" → eventType: LEAVE, isAttendanceMessage: true, confidence: 0.85
+- "Today evening shift leave not as per scrum meeting book reming usr GHA qr" → eventType: LEAVE, isAttendanceMessage: true, confidence: 0.85
 
 ## Leave Types
 - ANNUAL_LEAVE: Planned time off
@@ -330,9 +515,13 @@ export class AiParserService {
     throw lastError;
   }
 
-  async parseMessage(messageText: string, referenceDate: Date = new Date()): Promise<AiParseResult> {
+  async parseMessage(
+    messageText: string,
+    referenceDate: Date = new Date(),
+    context?: ParseContext
+  ): Promise<AiParseResult> {
     // ── Step 1: Try rule-based parsing first (fast, no API call) ──────────
-    const ruleResult = ruleBasedParse(messageText, referenceDate);
+    const ruleResult = ruleBasedParse(messageText, referenceDate, context);
     if (ruleResult) {
       logger.info(`Rule-based attendance parse completed (${ruleResult.eventType}, confidence: ${ruleResult.confidence})`);
       return ruleResult;

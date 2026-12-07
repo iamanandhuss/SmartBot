@@ -6,8 +6,9 @@ import { logger } from '../../config/logger';
 import { AiParserService, AiParseResult } from '../ai-parser/ai-parser.service';
 import { AttendanceIngestionService } from '../attendance/attendance-ingestion.service';
 import { AttendanceCalculationService } from '../attendance/attendance-calculation.service';
+import { buildAttendanceParseContext } from '../attendance/attendance-parse-context';
 import { ScheduledAlertsService } from './scheduled-alerts.service';
-import { AttendanceEventType, ParseStatus, RegularizationStatus } from '../../types/prisma-shim';
+import { AttendanceEventType, ParseStatus, RegularizationStatus, ReviewStatus } from '../../types/prisma-shim';
 import { toBusinessWallClockDate, toDateOnly, toISODateString } from '../../utils/date.utils';
 
 export class TelegramBotService {
@@ -571,11 +572,25 @@ export class TelegramBotService {
       await this.handleTextMessage(ctx);
     });
 
-    // Preserving original message
+    // Ignore edits to already-PARSED attendance logs to preserve audit trail,
+    // while allowing typo corrections on unresolved (REVIEW/IGNORED/FAILED) messages.
     this.bot.on('edited_message', async (ctx) => {
       const msg = ctx.editedMessage as Message.TextMessage;
-      if (msg?.text && ctx.chat && this.isAllowedGroup(ctx.chat.id)) {
+      if (!msg?.text || !ctx.chat) return;
+      if (ctx.chat.type !== 'private' && !this.isAllowedGroup(ctx.chat.id)) return;
+
+      const chatIdStr = String(ctx.chat.id);
+      const existing = await prisma.telegramMessage.findUnique({
+        where: { chatId_messageId: { chatId: chatIdStr, messageId: msg.message_id } },
+      });
+
+      if (existing?.parseStatus === ParseStatus.PARSED) {
         logger.info(`Edited Telegram message ${msg.message_id} ignored to preserve attendance audit`);
+        return;
+      }
+
+      if (ctx.chat.type !== 'private') {
+        await this.processMessage(msg, ctx.chat.id, existing);
       }
     });
 
@@ -1009,9 +1024,18 @@ export class TelegramBotService {
 
       // Parse natural-language time in / out / leave messages sent directly in private chat
       const messageDate = new Date(msg.date * 1000);
-      const aiResult = await this.aiParser.parseMessage(msg.text, messageDate);
+      const tgId = String(msg.from?.id ?? 'unknown');
+      const privateEmployee = await this.resolveLinkedEmployee(tgId, msg.from?.username);
+      const parseContext = privateEmployee
+        ? await buildAttendanceParseContext(
+            privateEmployee.id,
+            messageDate,
+            privateEmployee.workSchedules
+          )
+        : undefined;
+      const aiResult = await this.aiParser.parseMessage(msg.text, messageDate, parseContext);
       if (aiResult.isAttendanceMessage && aiResult.eventType !== AttendanceEventType.UNKNOWN) {
-        await this.handlePrivateAttendanceText(ctx, msg, aiResult);
+        await this.handlePrivateAttendanceText(ctx, msg, aiResult, privateEmployee);
         return;
       }
 
@@ -1037,11 +1061,15 @@ export class TelegramBotService {
   private async handlePrivateAttendanceText(
     ctx: Context,
     msg: Message.TextMessage,
-    aiResult: AiParseResult
+    aiResult: AiParseResult,
+    resolvedEmployee?: Awaited<ReturnType<TelegramBotService['resolveLinkedEmployee']>>
   ): Promise<void> {
     const chatIdStr = String(msg.chat.id);
     const tgId = String(msg.from?.id ?? 'unknown');
-    const employee = await this.resolveLinkedEmployee(tgId, msg.from?.username);
+    const employee =
+      resolvedEmployee !== undefined
+        ? resolvedEmployee
+        : await this.resolveLinkedEmployee(tgId, msg.from?.username);
     if (!employee) {
       await this.replyUnlinkedTelegram(ctx, tgId);
       return;
@@ -1087,30 +1115,36 @@ export class TelegramBotService {
 
   private async processMessage(
     msg: Message.TextMessage,
-    chatId: number
+    chatId: number,
+    existingOverride?: { id: string; parseStatus: string } | null
   ): Promise<void> {
     const chatIdStr = String(chatId);
     const telegramUserId = String(msg.from?.id ?? 'unknown');
     const messageDate = new Date(msg.date * 1000);
     const fullName = [msg.from?.first_name, msg.from?.last_name].filter(Boolean).join(' ').trim();
 
-    // Deduplication check
-    const existing = await prisma.telegramMessage.findUnique({
-      where: { chatId_messageId: { chatId: chatIdStr, messageId: msg.message_id } },
-    });
+    // Deduplication check (unless recovering a previously non-PARSED message after edit)
+    const existing =
+      existingOverride !== undefined
+        ? existingOverride
+        : await prisma.telegramMessage.findUnique({
+            where: { chatId_messageId: { chatId: chatIdStr, messageId: msg.message_id } },
+          });
 
-    if (existing) {
+    if (existing && existingOverride === undefined) {
       logger.debug(`Duplicate message ${msg.message_id} from chat ${chatIdStr}, skipping`);
       return;
     }
 
     // Check whether the user prefixed their Employee Code (e.g. "EMP001 clock in 9:00")
     const NON_CODE_KEYWORDS = new Set([
-      'in', 'out', 'time', 'timein', 'timeout', 'clock', 'clockin', 'clocked', 'clockout',
+      'in', 'out', 'time', 'timein', 'timeout', 'tim', 'tym', 't',
+      'clock', 'clockin', 'clocked', 'clockout',
       'check', 'checkin', 'checked', 'checkout', 'punch', 'punchin', 'punched', 'punchout',
       'login', 'logout', 'start', 'started', 'done',
       'today', 'early', 'late', 'permission', 'need', 'leaving', 'on',
-      'taking', 'sick', 'emergency', 'annual', 'good', 'morning', 'off',
+      'taking', 'sick', 'emergency', 'annual', 'good', 'morning', 'gm', 'off',
+      'reming', 'rem', 'remaining',
     ]);
     const trimmedText = msg.text.trim();
     const firstSpaceIdx = trimmedText.search(/\s+/);
@@ -1138,9 +1172,13 @@ export class TelegramBotService {
         ? restText
         : trimmedText;
 
-    // AI Parse
+    const parseContext = employee
+      ? await buildAttendanceParseContext(employee.id, messageDate, employee.workSchedules)
+      : undefined;
+
+    // AI Parse (deterministic rule-based first, Gemini AI fallback)
     logger.info(`Processing group ${chatIdStr} message ${msg.message_id} from user ${telegramUserId}: "${trimmedText}"`);
-    const aiResult = await this.aiParser.parseMessage(textForParser, messageDate);
+    const aiResult = await this.aiParser.parseMessage(textForParser, messageDate, parseContext);
 
     let parseStatus: ParseStatus = ParseStatus.IGNORED;
     if (aiResult.isAttendanceMessage) {
@@ -1151,21 +1189,30 @@ export class TelegramBotService {
       }
     }
 
-    // Store raw Telegram message
-    const telegramMessage = await prisma.telegramMessage.create({
-      data: {
-        messageId: msg.message_id,
-        chatId: chatIdStr,
-        telegramUserId,
-        username: msg.from?.username,
-        firstName: msg.from?.first_name,
-        lastName: msg.from?.last_name,
-        text: msg.text,
-        messageDate,
-        parseStatus,
-        employeeId: employee?.id,
-      },
-    });
+    // Store or update raw Telegram message
+    const telegramMessage = existing
+      ? await prisma.telegramMessage.update({
+          where: { id: existing.id },
+          data: {
+            text: msg.text,
+            parseStatus,
+            employeeId: employee?.id,
+          },
+        })
+      : await prisma.telegramMessage.create({
+          data: {
+            messageId: msg.message_id,
+            chatId: chatIdStr,
+            telegramUserId,
+            username: msg.from?.username,
+            firstName: msg.from?.first_name,
+            lastName: msg.from?.last_name,
+            text: msg.text,
+            messageDate,
+            parseStatus,
+            employeeId: employee?.id,
+          },
+        });
 
     if (!aiResult.isAttendanceMessage) return;
 
@@ -1202,6 +1249,17 @@ export class TelegramBotService {
         );
       }
       return;
+    }
+
+    if (existing) {
+      await prisma.aiReviewQueue.updateMany({
+        where: { telegramMessageId: telegramMessage.id, status: ReviewStatus.PENDING },
+        data: {
+          status: ReviewStatus.AUTO_APPROVED,
+          reviewNote: 'Auto-resolved from edited Telegram message',
+          reviewedAt: new Date(),
+        },
+      });
     }
 
     if (!employee) return;

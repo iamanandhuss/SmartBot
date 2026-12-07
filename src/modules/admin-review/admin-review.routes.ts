@@ -6,11 +6,101 @@ import { validate } from '../../middleware/validate.middleware';
 import { sendSuccess, sendPaginated } from '../../utils/response.utils';
 import { ConflictError, NotFoundError } from '../../middleware/error.middleware';
 import { AttendanceIngestionService } from '../attendance/attendance-ingestion.service';
-import { AttendanceEventType, ReviewStatus } from '@prisma/client';
-import { toDateOnly } from '../../utils/date.utils';
+import { AiParserService } from '../ai-parser/ai-parser.service';
+import { buildAttendanceParseContext } from '../attendance/attendance-parse-context';
+import { config } from '../../config/env';
+import { AttendanceEventType, ParseStatus, ReviewStatus } from '@prisma/client';
 
 const router = Router();
 const ingestion = new AttendanceIngestionService();
+const aiParser = new AiParserService();
+
+// POST /admin-review/reprocess-pending — re-run updated parser rules on PENDING queue items
+router.post(
+  '/reprocess-pending',
+  authenticate,
+  requireManager,
+  async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const pendingItems = await prisma.aiReviewQueue.findMany({
+        where: { status: ReviewStatus.PENDING },
+        include: {
+          telegramMessage: {
+            include: {
+              employee: { include: { workSchedules: true } },
+            },
+          },
+        },
+        orderBy: { createdAt: 'asc' },
+      });
+
+      let resolved = 0;
+      for (const item of pendingItems) {
+        const tgMsg = item.telegramMessage;
+        const employee = tgMsg.employee;
+        if (!employee || !employee.isActive) continue;
+
+        const trimmed = item.rawText.trim();
+        const firstSpace = trimmed.search(/\s+/);
+        let textForParser = trimmed;
+        if (firstSpace > 0) {
+          const firstToken = trimmed.slice(0, firstSpace);
+          if (firstToken.toLowerCase() === employee.employeeCode.toLowerCase()) {
+            textForParser = trimmed.slice(firstSpace).trim();
+          }
+        }
+
+        const context = await buildAttendanceParseContext(
+          employee.id,
+          tgMsg.messageDate,
+          employee.workSchedules
+        );
+        const parsed = await aiParser.parseMessage(textForParser, tgMsg.messageDate, context);
+
+        if (
+          parsed.isAttendanceMessage &&
+          parsed.eventType !== AttendanceEventType.UNKNOWN &&
+          parsed.confidence >= config.attendance.aiConfidenceThreshold
+        ) {
+          await ingestion.ingestFromAiResult({
+            employee: employee as any,
+            telegramMessageId: tgMsg.id,
+            aiResult: parsed,
+            messageDate: tgMsg.messageDate,
+          });
+
+          await prisma.telegramMessage.update({
+            where: { id: tgMsg.id },
+            data: { parseStatus: ParseStatus.PARSED },
+          });
+
+          await prisma.aiReviewQueue.update({
+            where: { id: item.id },
+            data: {
+              status: ReviewStatus.AUTO_APPROVED,
+              aiResponseJson: parsed as any,
+              aiConfidence: parsed.confidence,
+              failReason: null,
+              reviewedById: req.user!.userId,
+              reviewNote: 'Auto-resolved by re-running updated parser rules',
+              reviewedAt: new Date(),
+            },
+          });
+
+          resolved++;
+        }
+      }
+
+      sendSuccess(res, {
+        checked: pendingItems.length,
+        resolved,
+        remaining: pendingItems.length - resolved,
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+);
 
 router.post(
   '/:id/link-employee',
