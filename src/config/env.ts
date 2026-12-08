@@ -1,6 +1,10 @@
+import dns from 'dns';
 import dotenv from 'dotenv';
 import path from 'path';
 import { z } from 'zod';
+
+// Prefer IPv4 DNS results first to avoid Node 24 undici IPv6 connect timeouts on dual-stack hosts
+dns.setDefaultResultOrder('ipv4first');
 
 dotenv.config({ path: path.resolve(process.cwd(), '.env') });
 
@@ -10,6 +14,8 @@ const envSchema = z.object({
   API_PREFIX: z.string().default('/api/v1'),
 
   DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
+  DIRECT_URL: z.string().optional(),
+  READONLY_DATABASE_URL: z.string().optional(),
 
   JWT_SECRET: z.string().min(32, 'JWT_SECRET must be at least 32 chars'),
   JWT_EXPIRES_IN: z.string().default('7d'),
@@ -22,7 +28,18 @@ const envSchema = z.object({
   TELEGRAM_ALLOWED_GROUP_IDS: z.string().default(''),
 
   GEMINI_API_KEY: z.string().min(1, 'GEMINI_API_KEY is required'),
-  GEMINI_MODEL: z.string().default('gemini-1.5-flash'),
+  GEMINI_MODEL: z.string().default('gemini-3.5-flash-lite'),
+  GEMINI_ANALYST_MODEL: z.string().default('gemini-3.5-flash-lite'),
+  GEMINI_TTS_MODEL: z.string().default('gemini-3.8-flash-tts'),
+  TTS_PROVIDER: z.enum(['gemini', 'google-cloud', 'none']).default('gemini'),
+  GOOGLE_CLOUD_TTS_KEY: z.string().optional(),
+  DEFAULT_LANGUAGE: z.string().default('ml-IN'),
+  VOICE_REPLY_MODE: z.enum(['both', 'voice', 'text']).default('both'),
+  VOICE_MAX_DURATION_SEC: z.coerce.number().int().min(5).max(300).default(120),
+  VOICE_MAX_BYTES: z.coerce.number().int().min(1024).default(10 * 1024 * 1024),
+  ANALYST_QUERY_TIMEOUT_MS: z.coerce.number().int().min(500).max(15000).default(5000),
+  ANALYST_MAX_ROWS: z.coerce.number().int().min(1).max(200).default(100),
+  ANALYST_RATE_LIMIT_PER_MIN: z.coerce.number().int().min(1).max(120).default(15),
 
   LATE_GRACE_MINUTES: z.coerce.number().default(5),
   OVERTIME_THRESHOLD_MINUTES: z.coerce.number().default(30),
@@ -59,6 +76,8 @@ export const config = {
 
   db: {
     url: env.DATABASE_URL,
+    directUrl: env.DIRECT_URL,
+    readonlyUrl: env.READONLY_DATABASE_URL?.trim() || env.DIRECT_URL?.trim() || env.DATABASE_URL,
   },
 
   jwt: {
@@ -84,6 +103,23 @@ export const config = {
   gemini: {
     apiKey: env.GEMINI_API_KEY,
     model: env.GEMINI_MODEL,
+    analystModel: env.GEMINI_ANALYST_MODEL,
+    ttsModel: env.GEMINI_TTS_MODEL,
+  },
+
+  voice: {
+    ttsProvider: env.TTS_PROVIDER,
+    googleCloudTtsKey: env.GOOGLE_CLOUD_TTS_KEY?.trim() || undefined,
+    defaultLanguage: env.DEFAULT_LANGUAGE,
+    defaultReplyMode: env.VOICE_REPLY_MODE,
+    maxDurationSec: env.VOICE_MAX_DURATION_SEC,
+    maxBytes: env.VOICE_MAX_BYTES,
+  },
+
+  analyst: {
+    queryTimeoutMs: env.ANALYST_QUERY_TIMEOUT_MS,
+    maxRows: env.ANALYST_MAX_ROWS,
+    rateLimitPerMinute: env.ANALYST_RATE_LIMIT_PER_MIN,
   },
 
   attendance: {

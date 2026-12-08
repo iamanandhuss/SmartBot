@@ -495,7 +495,7 @@ export class AiParserService {
 
   private async generateWithFallback(prompt: string): Promise<string> {
     const modelsToTry = Array.from(
-      new Set([config.gemini.model, 'gemini-2.5-flash', 'gemini-2.0-flash'].filter(Boolean))
+      new Set([config.gemini.model, 'gemini-3.5-flash-lite', 'gemini-3.5-flash', 'gemini-flash-latest'].filter(Boolean))
     );
 
     let lastError: unknown;

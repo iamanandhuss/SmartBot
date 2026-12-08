@@ -7,8 +7,11 @@ import { AiParserService, AiParseResult } from '../ai-parser/ai-parser.service';
 import { AttendanceIngestionService } from '../attendance/attendance-ingestion.service';
 import { AttendanceCalculationService } from '../attendance/attendance-calculation.service';
 import { buildAttendanceParseContext } from '../attendance/attendance-parse-context';
+import { AnalystActor } from '../ai-analyst/analyst-schema';
+import { TelegramAnalystHandler } from '../ai-analyst/analyst-telegram.handler';
+import { checkReadOnlyHealth } from '../../config/readonly-database';
 import { ScheduledAlertsService } from './scheduled-alerts.service';
-import { AttendanceEventType, ParseStatus, RegularizationStatus, ReviewStatus } from '../../types/prisma-shim';
+import { AttendanceEventType, ParseStatus, RegularizationStatus, ReviewStatus, UserRole } from '../../types/prisma-shim';
 import { toBusinessWallClockDate, toDateOnly, toISODateString } from '../../utils/date.utils';
 
 export class TelegramBotService {
@@ -17,6 +20,7 @@ export class TelegramBotService {
   private ingestion: AttendanceIngestionService;
   private calculator: AttendanceCalculationService;
   private alertsService: ScheduledAlertsService;
+  private analystHandler: TelegramAnalystHandler;
   private isRunning = false;
 
   constructor() {
@@ -25,6 +29,12 @@ export class TelegramBotService {
     this.ingestion = new AttendanceIngestionService();
     this.calculator = new AttendanceCalculationService();
     this.alertsService = new ScheduledAlertsService(this.bot);
+    this.analystHandler = new TelegramAnalystHandler({
+      bot: this.bot,
+      resolveActor: (ctx) => this.resolveAnalystActor(ctx),
+      replyUnlinked: (ctx, tgId) => this.replyUnlinkedTelegram(ctx, tgId),
+      replyPrivately: (ctx, text, extra) => this.replyPrivately(ctx, text, extra),
+    });
     this.setupHandlers();
   }
 
@@ -80,7 +90,8 @@ export class TelegramBotService {
     const employeeInclude = {
       workSchedules: true,
       users: {
-        select: { usualTimeIn: true, usualTimeOut: true },
+        select: { role: true, usualTimeIn: true, usualTimeOut: true },
+        orderBy: { createdAt: 'asc' as const },
         take: 1,
       },
     };
@@ -153,6 +164,51 @@ export class TelegramBotService {
         }
         return matched;
       }
+    }
+
+    return null;
+  }
+
+  private async resolveAnalystActor(ctx: Context): Promise<AnalystActor | null> {
+    const tgId = ctx.from?.id ? String(ctx.from.id).trim() : '';
+    if (!tgId || tgId === 'unknown') return null;
+
+    const emp = await this.resolveLinkedEmployee(tgId, ctx.from?.username);
+    if (emp) {
+      let role = (emp.users?.[0]?.role as UserRole | undefined) ?? undefined;
+      if (!role) {
+        const directUser = await prisma.user.findFirst({
+          where: {
+            OR: [{ employeeId: emp.id }, { telegramId: tgId }],
+            isActive: true,
+          },
+          select: { role: true },
+          orderBy: { role: 'asc' },
+        });
+        role = (directUser?.role as UserRole | undefined) ?? UserRole.VIEWER;
+      }
+
+      return {
+        telegramId: tgId,
+        employeeId: emp.id,
+        employeeName: emp.name,
+        employeeCode: emp.employeeCode,
+        role,
+      };
+    }
+
+    const portalUser = await prisma.user.findUnique({
+      where: { telegramId: tgId },
+      select: { id: true, name: true, role: true, isActive: true, employeeId: true },
+    });
+    if (portalUser && portalUser.isActive) {
+      return {
+        telegramId: tgId,
+        employeeId: portalUser.employeeId || `portal_${portalUser.id}`,
+        employeeName: portalUser.name,
+        employeeCode: portalUser.role === 'ADMIN' ? 'ADMIN' : 'PORTAL',
+        role: portalUser.role as UserRole,
+      };
     }
 
     return null;
@@ -298,6 +354,7 @@ export class TelegramBotService {
         `👤 *Employee:* *${emp.name}* (\`${emp.employeeCode}\`${groupLabel})\n` +
         `🆔 *Telegram ID:* \`${tgId}\`\n\n` +
         `Web sign-in uses your *Employee Code* (\`${emp.employeeCode}\`) and the *Passkey* set by your Administrator.\n` +
+        `🎙️ *AI Database Analyst:* Send any *voice or text question* in Malayalam, English, or Manglish here to query attendance & workforce analytics (see /help).\n\n` +
         `👇 *Use the buttons below to check status, log breaks, or open the dashboard:*`,
         { parse_mode: 'Markdown', ...this.getMainKeyboard() }
       );
@@ -306,6 +363,74 @@ export class TelegramBotService {
         parse_mode: 'Markdown',
         ...this.getPunchInlineKeyboard(),
       });
+    });
+
+    // ── AI Voice Database Analyst Commands ─────────────────────────────────
+    this.bot.command('help', async (ctx) => {
+      await this.analystHandler.handleHelp(ctx);
+    });
+
+    this.bot.command(['aistatus', 'dbstatus'], async (ctx) => {
+      await this.analystHandler.handleAiStatus(ctx);
+    });
+
+    this.bot.command('language', async (ctx) => {
+      const msgText = (ctx.message as Message.TextMessage)?.text || '';
+      const arg = msgText.replace(/^\/language(?:@\w+)?\s*/i, '').trim();
+      await this.analystHandler.handleLanguage(ctx, arg);
+    });
+
+    this.bot.command('voice', async (ctx) => {
+      const msgText = (ctx.message as Message.TextMessage)?.text || '';
+      const arg = msgText.replace(/^\/voice(?:@\w+)?\s*/i, '').trim() || 'both';
+      await this.analystHandler.handleVoiceMode(ctx, arg);
+    });
+
+    this.bot.command('text', async (ctx) => {
+      await this.analystHandler.handleVoiceMode(ctx, 'text');
+    });
+
+    this.bot.command(['dbsummary', 'analyst_summary'], async (ctx) => {
+      await this.analystHandler.handleInsights(ctx, 'overview');
+    });
+
+    this.bot.command('insights', async (ctx) => {
+      await this.analystHandler.handleInsights(ctx, 'insights');
+    });
+
+    this.bot.command('reset', async (ctx) => {
+      await this.analystHandler.handleReset(ctx);
+    });
+
+    this.bot.command('ask', async (ctx) => {
+      const msgText = (ctx.message as Message.TextMessage)?.text || '';
+      const question = msgText.replace(/^\/ask(?:@\w+)?\s*/i, '').trim();
+      await this.analystHandler.handleTextQuestion(ctx, question);
+    });
+
+    this.bot.action('analyst_lang_ml', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.analystHandler.handleLanguageCallback(ctx, 'ml-IN');
+    });
+    this.bot.action('analyst_lang_en', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.analystHandler.handleLanguageCallback(ctx, 'en-IN');
+    });
+    this.bot.action('analyst_lang_auto', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.analystHandler.handleLanguageCallback(ctx, 'auto');
+    });
+    this.bot.action('analyst_mode_both', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.analystHandler.handleModeCallback(ctx, 'both');
+    });
+    this.bot.action('analyst_mode_voice', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.analystHandler.handleModeCallback(ctx, 'voice');
+    });
+    this.bot.action('analyst_mode_text', async (ctx) => {
+      await ctx.answerCbQuery();
+      await this.analystHandler.handleModeCallback(ctx, 'text');
     });
 
     // ── Command: /punch, /menu ─────────────────────────────────────────────
@@ -567,6 +692,11 @@ export class TelegramBotService {
       }
     });
 
+    // ── Voice Messages (AI Database Analyst) ──────────────────────────────
+    this.bot.on('voice', async (ctx) => {
+      await this.analystHandler.handleVoiceMessage(ctx);
+    });
+
     // ── Text Messages (Group & Private) ────────────────────────────────────
     this.bot.on('text', async (ctx) => {
       await this.handleTextMessage(ctx);
@@ -693,9 +823,12 @@ export class TelegramBotService {
 
     const today = toDateOnly(new Date());
     await this.calculator.ensureDailyRecords(today);
-    const record = await prisma.attendanceRecord.findUnique({
-      where: { employeeId_date: { employeeId: emp.id, date: today } },
-    });
+    const [record, dbHealth] = await Promise.all([
+      prisma.attendanceRecord.findUnique({
+        where: { employeeId_date: { employeeId: emp.id, date: today } },
+      }),
+      checkReadOnlyHealth(),
+    ]);
 
     const formatT = (d?: Date | null) =>
       d ? this.formatWallClockTime(new Date(d)) : '—';
@@ -706,6 +839,7 @@ export class TelegramBotService {
 
     const usualIn = emp.users?.[0]?.usualTimeIn || emp.workSchedules?.find((s) => s.isWorkday)?.scheduledInTime || '09:00';
     const usualOut = emp.users?.[0]?.usualTimeOut || emp.workSchedules?.find((s) => s.isWorkday)?.scheduledOutTime || '18:00';
+    const aiReady = Boolean(config.gemini.apiKey);
 
     await this.replyPrivately(
       ctx,
@@ -716,7 +850,8 @@ export class TelegramBotService {
       `🔴 *Check Out:* ${formatT(record?.lastCheckOut)}\n` +
       `⏱ *Working Hours:* ${workingH}\n` +
       `⏰ *Late Minutes:* ${record?.lateMinutes || 0}m\n` +
-      `⚙️ *Scheduled Hours:* ${usualIn} - ${usualOut}`,
+      `⚙️ *Scheduled Hours:* ${usualIn} - ${usualOut}\n\n` +
+      `🤖 *AI Voice Analyst:* ${aiReady ? '🟢 Ready' : '⚪ No Key'} | *Read-Only DB:* ${dbHealth.ok ? `🟢 Connected (${dbHealth.latencyMs}ms)` : '🔴 Unreachable'}`,
       { parse_mode: 'Markdown' }
     );
   }
@@ -1039,12 +1174,16 @@ export class TelegramBotService {
         return;
       }
 
-      // Default fallback in private chat
-      await ctx.reply(
-        `👋 *Hello! Welcome to AttendanceAI.*\n\n` +
-        `Use the buttons below to check your status, log breaks, or sign in on the web portal with your Employee Code & Passkey:`,
-        { parse_mode: 'Markdown', ...this.getMainKeyboard() }
-      );
+      if (/^(?:hi|hello|hey|menu|namaskaram|namaste)[!.?\s]*$/i.test(msg.text.trim())) {
+        await ctx.reply(
+          `👋 *Hello! Welcome to AttendanceAI.*\n\n` +
+          `Ask me any *voice or text question* about the database (Malayalam, English, or Manglish), use /help, or tap a quick button below:`,
+          { parse_mode: 'Markdown', ...this.getMainKeyboard() }
+        );
+        return;
+      }
+
+      await this.analystHandler.handleTextQuestion(ctx, msg.text);
       return;
     }
 

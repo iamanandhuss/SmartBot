@@ -5,6 +5,7 @@ import rateLimit from 'express-rate-limit';
 import { config } from './config/env';
 import { logger } from './config/logger';
 import { connectDatabase, disconnectDatabase } from './config/database';
+import { closeReadOnlyPool } from './config/readonly-database';
 import { errorHandler, notFoundHandler } from './middleware/error.middleware';
 import { getTelegramBotService } from './modules/telegram/telegram.service';
 
@@ -124,6 +125,7 @@ async function bootstrap(): Promise<void> {
     clearInterval(maintenanceTimer);
     await botService.stop();
     server.close(async () => {
+      await closeReadOnlyPool();
       await disconnectDatabase();
       logger.info('Server closed');
       process.exit(0);
