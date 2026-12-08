@@ -7,6 +7,15 @@ export interface TableSchemaMeta {
   adminOnly?: boolean;
   /** Column linking rows to employees.id when scoping a VIEWER user cleanly */
   employeeScopeColumn?: string;
+  /**
+   * VIEWER access mode:
+   * - 'self_only' (default): filter strictly WHERE employee_id = $1
+   * - 'team_masked': allow non-sensitive team presence/leave columns while NULL-masking
+   *   hours, overtime, late/early minutes, punch times, and private notes where employee_id != $1
+   */
+  viewerPolicy?: 'self_only' | 'team_masked';
+  viewerPublicColumns?: string[];
+  viewerActiveOnly?: boolean;
 }
 
 /**
@@ -14,12 +23,17 @@ export interface TableSchemaMeta {
  * Security boundaries:
  * - NEVER expose `users.password_hash` or `telegram_login_codes`.
  * - Restrict admin audit, AI queue, raw Telegram logs, and cross-user PII for VIEWER accounts.
+ * - For VIEWER accounts, allow team presence/leave availability while masking colleagues'
+ *   worked hours, overtime, late/early minutes, exact punch timestamps, and personal notes.
  */
 export const ANALYST_TABLE_ALLOWLIST: TableSchemaMeta[] = [
   {
     table: 'employees',
     description: 'Active and inactive staff directory, department, position, annual leave quota, and join date.',
     employeeScopeColumn: 'id',
+    viewerPolicy: 'team_masked',
+    viewerActiveOnly: true,
+    viewerPublicColumns: ['id', 'name', 'employee_code', 'department', 'position', 'is_active'],
     columns: [
       'id',
       'name',
@@ -37,6 +51,8 @@ export const ANALYST_TABLE_ALLOWLIST: TableSchemaMeta[] = [
     table: 'work_schedules',
     description: 'Configured shift schedule per employee per weekday (scheduled_in_time, scheduled_out_time, is_workday, is_overnight_shift, grace_minutes).',
     employeeScopeColumn: 'employee_id',
+    viewerPolicy: 'team_masked',
+    viewerPublicColumns: ['id', 'employee_id', 'weekday', 'is_workday', 'scheduled_in_time', 'scheduled_out_time', 'is_overnight_shift'],
     columns: [
       'id',
       'employee_id',
@@ -52,8 +68,10 @@ export const ANALYST_TABLE_ALLOWLIST: TableSchemaMeta[] = [
   },
   {
     table: 'attendance_records',
-    description: 'Daily calculated attendance summaries per employee per UTC date (status, first_check_in, last_check_out, working_minutes, scheduled_minutes, late_minutes, early_departure_minutes, overtime_minutes, has_missing_in, has_missing_out, note).',
+    description: 'Daily calculated attendance summaries per employee per UTC date (status visible across team; working_minutes, overtime_minutes, late_minutes, punch timestamps masked to self for VIEWER).',
     employeeScopeColumn: 'employee_id',
+    viewerPolicy: 'team_masked',
+    viewerPublicColumns: ['id', 'employee_id', 'date', 'status'],
     columns: [
       'id',
       'employee_id',
@@ -78,6 +96,7 @@ export const ANALYST_TABLE_ALLOWLIST: TableSchemaMeta[] = [
     table: 'attendance_events',
     description: 'Granular punch & status events (CHECK_IN, CHECK_OUT, LEAVE, PERMISSION_*, BREAK_START, BREAK_END). Always filter is_deleted = false unless inspecting deletions.',
     employeeScopeColumn: 'employee_id',
+    viewerPolicy: 'self_only',
     columns: [
       'id',
       'employee_id',
@@ -97,8 +116,22 @@ export const ANALYST_TABLE_ALLOWLIST: TableSchemaMeta[] = [
   },
   {
     table: 'leave_permissions',
-    description: 'Leave and partial-day permission records (date, type, is_full_day, is_preallocated, start_time, end_time, status, description, approved_at).',
+    description: 'Leave and partial-day permission records (date, type, is_full_day, is_preallocated, start_time, end_time, status; description/approver masked for colleagues of VIEWER).',
     employeeScopeColumn: 'employee_id',
+    viewerPolicy: 'team_masked',
+    viewerPublicColumns: [
+      'id',
+      'employee_id',
+      'attendance_record_id',
+      'date',
+      'type',
+      'is_full_day',
+      'is_preallocated',
+      'start_time',
+      'end_time',
+      'status',
+      'created_at',
+    ],
     columns: [
       'id',
       'employee_id',
@@ -120,6 +153,7 @@ export const ANALYST_TABLE_ALLOWLIST: TableSchemaMeta[] = [
     table: 'regularization_requests',
     description: 'Employee regularization requests for missed or corrected punches (date, requested_in, requested_out, reason, status, reviewed_at, review_note).',
     employeeScopeColumn: 'employee_id',
+    viewerPolicy: 'self_only',
     columns: [
       'id',
       'employee_id',
@@ -243,7 +277,7 @@ export function describeSchemaForPrompt(actor: AnalystActor): string {
 
   const scopeNote = isPrivileged
     ? `Scope: Organization-wide READ-ONLY access (${actor.role}).`
-    : `Scope: Strict SELF-ONLY READ-ONLY access for employee_id = '${actor.employeeId}' (${actor.employeeName}, ${actor.employeeCode}). You MUST NOT access or infer any other employee's records.`;
+    : `Scope: Standard VIEWER access for ${actor.employeeName} (${actor.employeeCode}, employee_id = '${actor.employeeId}'). You MAY answer team presence and leave enquiry questions (whether all users are present on a day, who all are present or on leave, and whether a user is present at a particular time via get_team_presence_and_leaves or get_leave_analytics). You MUST NEVER expose, compute, or share another employee's worked hours, overtime, late/early minutes, detailed punch timestamps, or personal leave reasons — those details are strictly restricted to ${actor.employeeCode}'s own records only.`;
 
   const timeNote =
     'Timezone & Storage Note: Business timezone is IST (Asia/Kolkata, UTC+5:30). `attendance_records.date`, `attendance_events.event_date`, and `leave_permissions.date` store midnight UTC calendar dates (`YYYY-MM-DDT00:00:00.000Z`). `users.created_at` and `employees.joined_at` are UTC timestamps representing creation time.';

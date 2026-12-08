@@ -109,11 +109,29 @@ function buildScopedTableCtes(
   const params: unknown[] = isPrivileged ? [] : [employeeId];
 
   const ctes = allowedTables.map((meta) => {
-    const colList = meta.columns.map((c) => `"${c}"`).join(', ');
     if (isPrivileged) {
+      const colList = meta.columns.map((c) => `"${c}"`).join(', ');
       return `${meta.table} AS (SELECT ${colList} FROM public.${meta.table})`;
     }
+
     const scopeCol = meta.employeeScopeColumn ?? 'employee_id';
+
+    if (meta.viewerPolicy === 'team_masked') {
+      const publicSet = new Set(meta.viewerPublicColumns ?? []);
+      const projectedCols = meta.columns
+        .map((c) =>
+          publicSet.has(c)
+            ? `"${c}"`
+            : `CASE WHEN "${scopeCol}" = $1 THEN "${c}" ELSE NULL END AS "${c}"`
+        )
+        .join(', ');
+      const whereClause = meta.viewerActiveOnly
+        ? ` WHERE "is_active" = true OR "${scopeCol}" = $1`
+        : '';
+      return `${meta.table} AS (SELECT ${projectedCols} FROM public.${meta.table}${whereClause})`;
+    }
+
+    const colList = meta.columns.map((c) => `"${c}"`).join(', ');
     return `${meta.table} AS (SELECT ${colList} FROM public.${meta.table} WHERE "${scopeCol}" = $1)`;
   });
 

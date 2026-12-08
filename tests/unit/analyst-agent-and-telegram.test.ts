@@ -118,6 +118,107 @@ describe('Analytics Tools, Security Boundaries, and DB Timeout Handling', () => 
     expect(out.errorCode).toBe('TIMEOUT');
     expect(out.error).toBe('Database query timed out');
   });
+
+  it('allows VIEWER to check team presence, leave status, and presence at a particular time WITHOUT exposing colleagues overtime or worked hours', async () => {
+    mockExecReadOnly
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            employee_id: 'emp-v1',
+            name: 'Aswathy',
+            employee_code: 'BK',
+            department: 'Ops',
+            record_status: 'PRESENT',
+            first_check_in: '2026-12-08T09:00:00.000Z',
+            last_check_out: '2026-12-08T18:30:00.000Z',
+            is_workday: true,
+          },
+          {
+            employee_id: 'emp-2',
+            name: 'Prakash',
+            employee_code: 'VV',
+            department: 'Ops',
+            record_status: 'PRESENT',
+            first_check_in: '2026-12-08T08:45:00.000Z',
+            last_check_out: '2026-12-08T13:00:00.000Z',
+            is_workday: true,
+          },
+          {
+            employee_id: 'emp-3',
+            name: 'Sajna',
+            employee_code: 'SJS',
+            department: 'Tech',
+            record_status: 'LEAVE',
+            first_check_in: null,
+            last_check_out: null,
+            is_workday: true,
+          },
+        ],
+        rowCount: 3,
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          {
+            employee_id: 'emp-3',
+            type: 'ANNUAL_LEAVE',
+            status: 'APPROVED',
+            is_full_day: true,
+            is_preallocated: true,
+            start_time: null,
+            end_time: null,
+          },
+        ],
+        rowCount: 1,
+      });
+
+    const out = await executeAnalystTool(
+      'get_team_presence_and_leaves',
+      { date: '2026-12-08', time: '14:30' },
+      viewerActor
+    );
+
+    expect(out.scope).toBe('TEAM_PRESENCE_AND_LEAVES');
+    expect((out.summary as any).allUsersPresent).toBe(false);
+    expect((out.summary as any).presentCount).toBe(2);
+    expect((out.summary as any).onLeaveCount).toBe(1);
+    expect((out.summary as any).presentAtTimeCount).toBe(1); // Aswathy yes, Prakash checked out at 13:00, Sajna on leave
+    expect((out.summary as any).notPresentAtTimeCount).toBe(2);
+
+    const employees = out.employees as any[];
+    const prakash = employees.find((e) => e.employeeCode === 'VV');
+    expect(prakash.isPresentAtRequestedTime).toBe(false);
+    expect(prakash.timePresenceReason).toContain('Checked out before 14:30');
+    // Colleagues' worked hours, overtime, late minutes, and exact punch timestamps must NEVER appear
+    expect(prakash.workingMinutes).toBeUndefined();
+    expect(prakash.overtimeMinutes).toBeUndefined();
+    expect(prakash.firstCheckIn).toBeUndefined();
+    expect(prakash.lastCheckOut).toBeUndefined();
+
+    const aswathy = employees.find((e) => e.employeeCode === 'BK');
+    expect(aswathy.isPresentAtRequestedTime).toBe(true);
+  });
+
+  it('allows VIEWER leave enquiry across team while masking colleagues private descriptions', async () => {
+    mockExecReadOnly
+      .mockResolvedValueOnce({
+        rows: [{ type: 'ANNUAL_LEAVE', status: 'APPROVED', is_preallocated: true, count: 2 }],
+        rowCount: 1,
+      })
+      .mockResolvedValueOnce({
+        rows: [
+          { name: 'Aswathy', employee_code: 'BK', date: '2026-12-10T00:00:00.000Z', type: 'ANNUAL_LEAVE', status: 'APPROVED', description: 'Personal family trip' },
+          { name: 'Prakash', employee_code: 'VV', date: '2026-12-11T00:00:00.000Z', type: 'SICK_LEAVE', status: 'APPROVED', description: null },
+        ],
+        rowCount: 2,
+      });
+
+    const out = await executeAnalystTool('get_leave_analytics', { period: 'this_month' }, viewerActor);
+    expect(out.scope).toBe('TEAM_LEAVE_ENQUIRY');
+    expect((out.leaveEntries as any[])).toHaveLength(2);
+    // Verify SQL query masked colleague descriptions with $3 = actor.employeeId
+    expect(mockExecReadOnly.mock.calls[1][0]).toContain('CASE WHEN lp.employee_id = $3 THEN lp.description ELSE NULL END');
+    expect(mockExecReadOnly.mock.calls[1][1][2]).toBe('emp-v1');
+  });
 });
 
 describe('GeminiDatabaseAgent Function Calling & Isolated Session Memory', () => {

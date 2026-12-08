@@ -43,17 +43,25 @@ describe('validateAndScopeSelectSql (Read-Only SQL Firewall)', () => {
     expect(res.scopedSql).toContain('LIMIT 25');
   });
 
-  it('automatically row-scopes VIEWER queries to own employeeId ($1) and caps max rows at 100', () => {
+  it('masks colleagues worked hours, overtime, late minutes, and punch times for VIEWER while allowing team presence & leaves', () => {
     const res = validateAndScopeSelectSql(
-      'SELECT date, status, working_minutes FROM attendance_records ORDER BY date DESC LIMIT 5000',
+      'SELECT date, status, working_minutes, overtime_minutes, first_check_in FROM attendance_records ORDER BY date DESC LIMIT 5000',
       viewerActor,
       5000
     );
 
     expect(res.limitApplied).toBe(100);
     expect(res.params).toEqual(['emp-viewer-1']);
-    expect(res.scopedSql).toContain('WHERE "employee_id" = $1');
+    expect(res.scopedSql).toContain('CASE WHEN "employee_id" = $1 THEN "working_minutes" ELSE NULL END AS "working_minutes"');
+    expect(res.scopedSql).toContain('CASE WHEN "employee_id" = $1 THEN "overtime_minutes" ELSE NULL END AS "overtime_minutes"');
+    expect(res.scopedSql).toContain('CASE WHEN "employee_id" = $1 THEN "first_check_in" ELSE NULL END AS "first_check_in"');
     expect(res.scopedSql).toContain('LIMIT 100');
+
+    const eventsRes = validateAndScopeSelectSql(
+      'SELECT event_type, event_time FROM attendance_events',
+      viewerActor
+    );
+    expect(eventsRes.scopedSql).toContain('FROM public.attendance_events WHERE "employee_id" = $1');
   });
 
   it('supports CTE queries without breaking row-scoping', () => {

@@ -1,7 +1,7 @@
 import { Type, FunctionDeclaration } from '@google/genai';
 import { logger } from '../../config/logger';
 import { executeReadOnlyQuery, ReadOnlyDatabaseError } from '../../config/readonly-database';
-import { toBusinessWallClockDate, toISODateString } from '../../utils/date.utils';
+import { getWeekday, toBusinessWallClockDate, toISODateString } from '../../utils/date.utils';
 import {
   AnalystActor,
   describeSchemaForPrompt,
@@ -108,13 +108,35 @@ export const ANALYST_TOOL_DECLARATIONS: FunctionDeclaration[] = [
     },
   },
   {
-    name: 'get_leave_analytics',
+    name: 'get_team_presence_and_leaves',
     description:
-      'Get leave and permission analytics: counts by leave type, preallocated vs ad-hoc leaves, approval status breakdown, and annual leave quota usage.',
+      'Check team presence and leave status for a date (today, yesterday, tomorrow, YYYY-MM-DD): whether all users are present, who all are present, absent, or on leave, and optionally whether a user (or all users) is present at a particular time (e.g. "10:00", "14:30", or "now"). Does NOT return colleagues worked hours or overtime.',
     parameters: {
       type: Type.OBJECT,
       properties: {
-        period: { type: Type.STRING, description: 'today, this_month, last_month, last_30_days, this_year, custom' },
+        date: {
+          type: Type.STRING,
+          description: 'Optional YYYY-MM-DD date, or "today", "yesterday", "tomorrow" (defaults to today IST).',
+        },
+        time: {
+          type: Type.STRING,
+          description: 'Optional IST clock time ("10:00", "14:30", "10 AM", or "now") to verify who is present at that particular time.',
+        },
+        employeeQuery: {
+          type: Type.STRING,
+          description: 'Optional employee name, employee code, or department filter.',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_leave_analytics',
+    description:
+      'Get team leave and permission enquiry data: who is on leave for a date/period, counts by leave type, preallocated vs ad-hoc leaves, and approval status breakdown (private leave reasons are masked for non-admin colleagues).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        period: { type: Type.STRING, description: 'today, tomorrow, this_month, last_month, last_30_days, this_year, custom' },
         startDate: { type: Type.STRING, description: 'Optional YYYY-MM-DD start date' },
         endDate: { type: Type.STRING, description: 'Optional YYYY-MM-DD end date' },
       },
@@ -201,6 +223,17 @@ export function resolveDateWindow(
   }
 
   const p = (period || 'today').toLowerCase().trim();
+  if (p === 'tomorrow') {
+    const tmr = addDaysYmd(todayYmd, 1);
+    return {
+      label: 'tomorrow',
+      startYmd: tmr,
+      endYmd: tmr,
+      prevLabel: 'today',
+      prevStartYmd: todayYmd,
+      prevEndYmd: todayYmd,
+    };
+  }
   if (p === 'yesterday') {
     const yest = addDaysYmd(todayYmd, -1);
     const dayBefore = addDaysYmd(todayYmd, -2);
@@ -404,6 +437,126 @@ async function fetchAttendanceSummaryBlock(
   };
 }
 
+function resolveSingleTargetDateYmd(dateArg?: unknown, now: Date = new Date()): string {
+  const wallNow = toBusinessWallClockDate(now);
+  const todayYmd = toISODateString(wallNow);
+  if (typeof dateArg !== 'string' || !dateArg.trim()) return todayYmd;
+
+  const trimmed = dateArg.trim().toLowerCase();
+  if (trimmed === 'today') return todayYmd;
+  if (trimmed === 'yesterday') return addDaysYmd(todayYmd, -1);
+  if (trimmed === 'tomorrow') return addDaysYmd(todayYmd, 1);
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  return todayYmd;
+}
+
+function parseTargetClockTimeHhMm(timeArg: unknown, now: Date = new Date()): string | null {
+  if (typeof timeArg !== 'string' || !timeArg.trim()) return null;
+  const trimmed = timeArg.trim().toLowerCase();
+  if (trimmed === 'now' || trimmed === 'current') {
+    const wallNow = toBusinessWallClockDate(now);
+    return `${String(wallNow.getUTCHours()).padStart(2, '0')}:${String(
+      wallNow.getUTCMinutes()
+    ).padStart(2, '0')}`;
+  }
+
+  const m = trimmed.match(/^(\d{1,2})(?:[.:](\d{2}))?\s*(am|pm)?$/i);
+  if (!m) return null;
+  let hours = parseInt(m[1], 10);
+  const mins = m[2] ? parseInt(m[2], 10) : 0;
+  const mer = m[3]?.toLowerCase();
+  if (Number.isNaN(hours) || Number.isNaN(mins) || mins < 0 || mins > 59) return null;
+
+  if (mer) {
+    if (hours < 1 || hours > 12) return null;
+    if (mer === 'pm' && hours < 12) hours += 12;
+    if (mer === 'am' && hours === 12) hours = 0;
+  } else if (hours < 0 || hours > 23) {
+    return null;
+  }
+
+  return `${String(hours).padStart(2, '0')}:${String(mins).padStart(2, '0')}`;
+}
+
+function evaluateEmployeePresenceAtTime(opts: {
+  targetDateYmd: string;
+  targetHhMm: string;
+  todayYmd: string;
+  nowIstMs: number;
+  dayStatus: string;
+  firstCheckIn: unknown;
+  lastCheckOut: unknown;
+  leave?: {
+    status: string;
+    is_full_day: boolean;
+    start_time?: string | null;
+    end_time?: string | null;
+  } | null;
+}): { isPresent: boolean | null; reason: string } {
+  if (
+    opts.dayStatus === 'LEAVE' ||
+    (opts.leave &&
+      opts.leave.is_full_day &&
+      (opts.leave.status === 'APPROVED' || opts.leave.status === 'AUTO_APPROVED'))
+  ) {
+    return { isPresent: false, reason: 'On leave' };
+  }
+
+  if (opts.dayStatus === 'ABSENT') {
+    return { isPresent: false, reason: 'Absent' };
+  }
+
+  if ((opts.dayStatus === 'WEEKEND' || opts.dayStatus === 'HOLIDAY') && !opts.firstCheckIn) {
+    return { isPresent: false, reason: opts.dayStatus === 'WEEKEND' ? 'Weekend / off-day' : 'Holiday' };
+  }
+
+  if (
+    opts.leave &&
+    !opts.leave.is_full_day &&
+    opts.leave.start_time &&
+    opts.leave.end_time &&
+    (opts.leave.status === 'APPROVED' || opts.leave.status === 'AUTO_APPROVED') &&
+    opts.targetHhMm >= opts.leave.start_time &&
+    opts.targetHhMm <= opts.leave.end_time
+  ) {
+    return { isPresent: false, reason: 'On partial-day permission' };
+  }
+
+  if (!opts.firstCheckIn) {
+    return {
+      isPresent: opts.targetDateYmd > opts.todayYmd ? null : false,
+      reason: opts.targetDateYmd > opts.todayYmd ? 'Future date (no punches yet)' : 'Not checked in',
+    };
+  }
+
+  const targetMs = Date.parse(`${opts.targetDateYmd}T${opts.targetHhMm}:00.000Z`);
+  const inMs = new Date(opts.firstCheckIn as string | Date).getTime();
+  if (Number.isNaN(inMs) || Number.isNaN(targetMs)) {
+    return { isPresent: null, reason: 'Unable to determine check-in time' };
+  }
+
+  if (targetMs < inMs) {
+    return { isPresent: false, reason: `Not checked in at ${opts.targetHhMm}` };
+  }
+
+  if (opts.lastCheckOut) {
+    const outMs = new Date(opts.lastCheckOut as string | Date).getTime();
+    if (!Number.isNaN(outMs) && targetMs > outMs) {
+      return { isPresent: false, reason: `Checked out before ${opts.targetHhMm}` };
+    }
+    return { isPresent: true, reason: `Present at ${opts.targetHhMm}` };
+  }
+
+  if (opts.targetDateYmd === opts.todayYmd) {
+    if (targetMs <= opts.nowIstMs + 5 * 60_000) {
+      return { isPresent: true, reason: `Present at ${opts.targetHhMm} (checked in)` };
+    }
+    return { isPresent: null, reason: `${opts.targetHhMm} has not arrived yet today` };
+  }
+
+  return { isPresent: null, reason: 'Checked in earlier, check-out missing' };
+}
+
 export async function executeAnalystTool(
   toolName: string,
   rawArgs: Record<string, unknown>,
@@ -431,7 +584,7 @@ export async function executeAnalystTool(
         const monthRange = istBoundaryToUtcRange(monthWin.startYmd, monthWin.endYmd);
 
         if (!isPrivileged) {
-          const [empRes, recToday, recMonth, pendingLeaves] = await Promise.all([
+          const [empRes, recToday, recMonth, pendingLeaves, teamPresenceRes] = await Promise.all([
             executeReadOnlyQuery(
               `SELECT name, employee_code, department, position, annual_leave_quota, is_active, joined_at
                FROM public.employees WHERE id = $1`,
@@ -447,15 +600,38 @@ export async function executeAnalystTool(
               `SELECT COUNT(*)::int AS count FROM public.leave_permissions WHERE employee_id = $1 AND status = 'PENDING'`,
               [actor.employeeId]
             ),
+            executeReadOnlyQuery<Record<string, unknown>>(
+              `SELECT
+                 COUNT(*)::int AS total_active_employees,
+                 COUNT(*) FILTER (WHERE ar.status = 'PRESENT')::int AS present_count,
+                 COUNT(*) FILTER (WHERE ar.status = 'LEAVE')::int AS on_leave_count,
+                 COUNT(*) FILTER (WHERE ar.status = 'ABSENT')::int AS absent_count,
+                 COUNT(*) FILTER (WHERE ar.status = 'PENDING' OR ar.id IS NULL)::int AS pending_count
+               FROM public.employees e
+               LEFT JOIN public.attendance_records ar ON ar.employee_id = e.id AND ar.date = $1::timestamp
+               WHERE e.is_active = true`,
+              [`${todayWin.startYmd}T00:00:00.000Z`]
+            ),
           ]);
 
+          const teamRow = (teamPresenceRes.rows[0] ?? {}) as any;
           payload = {
-            scope: 'SELF_ONLY',
+            scope: 'SELF_METRICS_PLUS_TEAM_PRESENCE',
             todayDateIst: todayWin.startYmd,
             profile: empRes.rows[0] ?? null,
             todayAttendance: recToday.rows[0] ?? null,
             thisMonthSummary: recMonth.summary,
             myPendingLeaveRequests: (pendingLeaves.rows[0] as any)?.count ?? 0,
+            teamTodayPresenceSummary: {
+              totalActiveEmployees: teamRow.total_active_employees ?? 0,
+              presentCount: teamRow.present_count ?? 0,
+              onLeaveCount: teamRow.on_leave_count ?? 0,
+              absentCount: teamRow.absent_count ?? 0,
+              pendingCount: teamRow.pending_count ?? 0,
+              allEmployeesPresent:
+                (teamRow.total_active_employees ?? 0) > 0 &&
+                teamRow.present_count === teamRow.total_active_employees,
+            },
           };
           break;
         }
@@ -715,41 +891,238 @@ export async function executeAnalystTool(
         break;
       }
 
+      case 'get_team_presence_and_leaves': {
+        const now = new Date();
+        const wallNow = toBusinessWallClockDate(now);
+        const todayYmd = toISODateString(wallNow);
+        const targetDateYmd = resolveSingleTargetDateYmd(rawArgs.date, now);
+        const targetTimeHhMm = parseTargetClockTimeHhMm(rawArgs.time, now);
+        const targetDateMidnightUtc = `${targetDateYmd}T00:00:00.000Z`;
+        const weekday = getWeekday(new Date(targetDateMidnightUtc));
+        const empQuery =
+          typeof rawArgs.employeeQuery === 'string' && rawArgs.employeeQuery.trim()
+            ? rawArgs.employeeQuery.trim()
+            : null;
+
+        const params: unknown[] = [targetDateMidnightUtc, weekday];
+        let empFilterSql = '';
+        if (empQuery) {
+          params.push(`%${empQuery}%`);
+          empFilterSql = `AND (e.name ILIKE $3 OR e.employee_code ILIKE $3 OR COALESCE(e.department, '') ILIKE $3)`;
+        }
+
+        const [rowsRes, leaveRes] = await Promise.all([
+          executeReadOnlyQuery<Record<string, unknown>>(
+            `SELECT
+               e.id AS employee_id,
+               e.name,
+               e.employee_code,
+               e.department,
+               ar.status AS record_status,
+               ar.first_check_in,
+               ar.last_check_out,
+               ws.is_workday
+             FROM public.employees e
+             LEFT JOIN public.attendance_records ar
+               ON ar.employee_id = e.id AND ar.date = $1::timestamp
+             LEFT JOIN public.work_schedules ws
+               ON ws.employee_id = e.id AND ws.weekday = $2::"Weekday"
+             WHERE e.is_active = true ${empFilterSql}
+             ORDER BY e.name ASC`,
+            params
+          ),
+          executeReadOnlyQuery<Record<string, unknown>>(
+            `SELECT
+               lp.employee_id,
+               lp.type,
+               lp.status,
+               lp.is_full_day,
+               lp.is_preallocated,
+               lp.start_time,
+               lp.end_time
+             FROM public.leave_permissions lp
+             WHERE lp.date = $1::timestamp
+               AND lp.status <> 'REJECTED'`,
+            [targetDateMidnightUtc]
+          ),
+        ]);
+
+        const leavesByEmp = new Map<string, any>();
+        for (const lr of leaveRes.rows as any[]) {
+          if (!leavesByEmp.has(lr.employee_id)) {
+            leavesByEmp.set(lr.employee_id, lr);
+          }
+        }
+
+        let presentCount = 0;
+        let absentCount = 0;
+        let onLeaveCount = 0;
+        let onPermissionCount = 0;
+        let weekendOrHolidayCount = 0;
+        let pendingCount = 0;
+        let presentAtTimeCount = 0;
+        let notPresentAtTimeCount = 0;
+        let unknownAtTimeCount = 0;
+
+        const employeesList = (rowsRes.rows as any[]).map((r) => {
+          const leaveRow = leavesByEmp.get(r.employee_id) ?? null;
+          let dayStatus: string = r.record_status || 'PENDING';
+          if (!r.record_status) {
+            if (
+              leaveRow &&
+              leaveRow.is_full_day &&
+              (leaveRow.status === 'APPROVED' || leaveRow.status === 'AUTO_APPROVED')
+            ) {
+              dayStatus = 'LEAVE';
+            } else if (r.is_workday === false) {
+              dayStatus = 'WEEKEND';
+            }
+          }
+
+          if (dayStatus === 'PRESENT') presentCount++;
+          else if (dayStatus === 'ABSENT') absentCount++;
+          else if (dayStatus === 'LEAVE') onLeaveCount++;
+          else if (dayStatus === 'PERMISSION') onPermissionCount++;
+          else if (dayStatus === 'WEEKEND' || dayStatus === 'HOLIDAY') weekendOrHolidayCount++;
+          else pendingCount++;
+
+          const timeCheck = targetTimeHhMm
+            ? evaluateEmployeePresenceAtTime({
+                targetDateYmd,
+                targetHhMm: targetTimeHhMm,
+                todayYmd,
+                nowIstMs: wallNow.getTime(),
+                dayStatus,
+                firstCheckIn: r.first_check_in,
+                lastCheckOut: r.last_check_out,
+                leave: leaveRow,
+              })
+            : null;
+
+          if (timeCheck) {
+            if (timeCheck.isPresent === true) presentAtTimeCount++;
+            else if (timeCheck.isPresent === false) notPresentAtTimeCount++;
+            else unknownAtTimeCount++;
+          }
+
+          return {
+            name: r.name,
+            employeeCode: r.employee_code,
+            department: r.department,
+            dayStatus,
+            isScheduledWorkday: r.is_workday ?? true,
+            ...(targetDateYmd === todayYmd && !targetTimeHhMm
+              ? { isCurrentlyCheckedIn: Boolean(r.first_check_in && !r.last_check_out) }
+              : {}),
+            ...(timeCheck
+              ? {
+                  isPresentAtRequestedTime: timeCheck.isPresent,
+                  timePresenceReason: timeCheck.reason,
+                }
+              : {}),
+            ...(leaveRow
+              ? {
+                  leave: {
+                    type: leaveRow.type,
+                    status: leaveRow.status,
+                    isFullDay: leaveRow.is_full_day,
+                    isPreallocated: leaveRow.is_preallocated,
+                    startTime: leaveRow.start_time,
+                    endTime: leaveRow.end_time,
+                  },
+                }
+              : {}),
+          };
+        });
+
+        const totalMatched = employeesList.length;
+        payload = {
+          scope: 'TEAM_PRESENCE_AND_LEAVES',
+          privacyNote:
+            'Team presence, leave status, and presence at a requested time are shown without exposing colleagues working hours, overtime, late minutes, or punch timestamps.',
+          dateIst: targetDateYmd,
+          weekday,
+          ...(targetTimeHhMm ? { requestedTimeIst: targetTimeHhMm } : {}),
+          summary: {
+            totalEmployeesMatched: totalMatched,
+            presentCount,
+            onLeaveCount,
+            onPermissionCount,
+            absentCount,
+            weekendOrHolidayCount,
+            pendingOrNotCheckedInCount: pendingCount,
+            allUsersPresent: totalMatched > 0 && presentCount === totalMatched,
+            ...(targetTimeHhMm
+              ? {
+                  presentAtTimeCount,
+                  notPresentAtTimeCount,
+                  unknownAtTimeCount,
+                  allPresentAtRequestedTime:
+                    totalMatched > 0 && presentAtTimeCount === totalMatched,
+                }
+              : {}),
+          },
+          employees: employeesList,
+        };
+        break;
+      }
+
       case 'get_leave_analytics': {
         const win = resolveDateWindow(
           (rawArgs.period as string | undefined) || 'this_month',
           rawArgs.startDate as string | undefined,
           rawArgs.endDate as string | undefined
         );
-        const params: unknown[] = [`${win.startYmd}T00:00:00.000Z`, `${win.endYmd}T23:59:59.999Z`];
-        if (!isPrivileged) params.push(actor.employeeId);
-        const scopeSql = isPrivileged ? '' : `AND lp.employee_id = $3`;
+        const startParam = `${win.startYmd}T00:00:00.000Z`;
+        const endParam = `${win.endYmd}T23:59:59.999Z`;
 
         const [byTypeRes, listRes] = await Promise.all([
           executeReadOnlyQuery(
             `SELECT lp.type, lp.status, lp.is_preallocated, COUNT(*)::int AS count
              FROM public.leave_permissions lp
-             WHERE lp.date >= $1::timestamp AND lp.date <= $2::timestamp ${scopeSql}
+             JOIN public.employees e ON e.id = lp.employee_id
+             WHERE e.is_active = true
+               AND lp.date >= $1::timestamp AND lp.date <= $2::timestamp
              GROUP BY lp.type, lp.status, lp.is_preallocated
              ORDER BY count DESC`,
-            params
+            [startParam, endParam]
           ),
           executeReadOnlyQuery(
-            `SELECT e.name, e.employee_code, lp.date, lp.type, lp.status, lp.is_preallocated, lp.is_full_day, lp.description
-             FROM public.leave_permissions lp
-             JOIN public.employees e ON e.id = lp.employee_id
-             WHERE lp.date >= $1::timestamp AND lp.date <= $2::timestamp ${scopeSql}
-             ORDER BY lp.date DESC
-             LIMIT 30`,
-            params
+            isPrivileged
+              ? `SELECT e.name, e.employee_code, e.department, lp.date, lp.type, lp.status, lp.is_full_day, lp.is_preallocated, lp.start_time, lp.end_time, lp.description
+                 FROM public.leave_permissions lp
+                 JOIN public.employees e ON e.id = lp.employee_id
+                 WHERE e.is_active = true
+                   AND lp.date >= $1::timestamp AND lp.date <= $2::timestamp
+                 ORDER BY lp.date DESC
+                 LIMIT 40`
+              : `SELECT
+                   e.name,
+                   e.employee_code,
+                   e.department,
+                   lp.date,
+                   lp.type,
+                   lp.status,
+                   lp.is_full_day,
+                   lp.is_preallocated,
+                   lp.start_time,
+                   lp.end_time,
+                   CASE WHEN lp.employee_id = $3 THEN lp.description ELSE NULL END AS description
+                 FROM public.leave_permissions lp
+                 JOIN public.employees e ON e.id = lp.employee_id
+                 WHERE e.is_active = true
+                   AND lp.date >= $1::timestamp AND lp.date <= $2::timestamp
+                 ORDER BY lp.date DESC
+                 LIMIT 40`,
+            isPrivileged ? [startParam, endParam] : [startParam, endParam, actor.employeeId]
           ),
         ]);
 
         payload = {
-          scope: isPrivileged ? 'ORGANIZATION' : 'SELF_ONLY',
+          scope: 'TEAM_LEAVE_ENQUIRY',
           period: `${win.startYmd} to ${win.endYmd}`,
           breakdown: byTypeRes.rows,
-          recentEntries: listRes.rows,
+          leaveEntries: listRes.rows,
         };
         break;
       }
